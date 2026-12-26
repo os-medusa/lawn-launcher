@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: MIT
 set -euo pipefail
 cd "$(dirname -- "$0")/.."
-revision=05facb22b33c24c1bb4f5f166d25b420b448a989
-tree=76da5ab999a8280ceb3b409dfbfa5947acc7f0dd
+revision=edbce85d17a9bae34b53ed2b3a364877daac7b46
+tree=fc3e1a7740055848b5bd2d9254bf93488e1af21e
 path=deps/lawn-toolkit
 mkdir -p deps
 if [[ ! -e $path && ! -L $path ]]; then

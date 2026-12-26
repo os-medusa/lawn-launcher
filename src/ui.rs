@@ -30,13 +30,13 @@ use lawn_toolkit::{
     ui::{
         color_id::ColorId,
         color_mixer::ColorRecipe,
+        controls::Button,
         geometry::Color,
         icon::{Icon, theme_icon_resolution},
         icon_loader,
+        input::{FieldFrame, InputEvent, InputMode, InputState},
         label::{Label, TextAlignment},
-        search_field::SearchField,
-        text_field::TextField,
-        text_field_view::{TextFieldEvent, TextFieldView},
+        search_field::SearchFieldStyle,
         theme::Theme,
     },
 };
@@ -589,11 +589,17 @@ impl Render for DragBadge {
             .child(self.label.clone())
     }
 }
+struct RenameDraft {
+    folder: String,
+    state: Entity<InputState>,
+    frame: Entity<FieldFrame<InputMode>>,
+}
 struct Launcher {
     session: Rc<RefCell<Session>>,
     generation: u64,
     focus: FocusHandle,
-    search: Entity<TextFieldView>,
+    search: Entity<InputState>,
+    search_frame: Entity<FieldFrame<InputMode>>,
     nav: Navigation,
     selected: StableSelection,
     motion: PageMotion,
@@ -624,7 +630,7 @@ struct Launcher {
     folder_page: usize,
     folder_selected: Option<usize>,
     folder_identity: StableSelection,
-    rename: Option<(String, Entity<TextFieldView>)>,
+    rename: Option<RenameDraft>,
     rename_sub: Option<Subscription>,
     menu: Option<Menu>,
     menu_index: usize,
@@ -645,17 +651,21 @@ impl Launcher {
         set_theme(session.borrow().theme, w, cx);
         let focus = cx.focus_handle();
         w.focus(&focus, cx);
-        let search = cx.new(|cx| {
-            let mut field = SearchField::new(tr("Search all applications"));
-            field.field.font_size = 13.;
-            field.style.inset = 12.;
-            field.style.gap = 6.;
-            field.style.fill = Some(ColorRecipe::new(|p| p.get(ColorId::Text).with_alpha(0.083)));
-            field.into_view(w, cx)
+        let placeholder = tr("Search all applications");
+        let search = cx.new(|cx| InputState::new(w, cx).placeholder(placeholder.clone()));
+        let search_frame = cx.new(|cx| {
+            FieldFrame::search(&search, placeholder, cx)
+                .search_style(SearchFieldStyle {
+                    inset: 12.,
+                    gap: 6.,
+                    fill: Some(ColorRecipe::new(|p| p.get(ColorId::Text).with_alpha(0.083))),
+                    ..Default::default()
+                })
+                .font_size(px(13.))
         });
-        let search_sub = cx.subscribe_in(&search, w, |v, f, e: &TextFieldEvent, w, cx| match e {
-            TextFieldEvent::Changed => {
-                let value = f.read(cx).field.text().to_owned();
+        let search_sub = cx.subscribe_in(&search, w, |v, f, e: &InputEvent, w, cx| match e {
+            InputEvent::Change => {
+                let value = f.read(cx).value().to_string();
                 v.search_task = None;
                 v.search_task = Some(cx.spawn(async move |weak, cx| {
                     cx.background_executor()
@@ -667,7 +677,7 @@ impl Launcher {
                     });
                 }));
             }
-            TextFieldEvent::Accepted => {
+            InputEvent::PressEnter { .. } if !f.read(cx).is_composing() => {
                 v.flush_query(cx);
                 v.activate_selected(w, cx);
             }
@@ -696,7 +706,7 @@ impl Launcher {
                         && v.drag.is_none()
                         && v.menu.is_none()
                         && v.rename.is_none()
-                        && v.search.read(cx).context_menu().is_none()
+                        && v.search_frame.read(cx).context_menu(cx).is_none()
                     {
                         v.store_home();
                         w.remove_window();
@@ -715,6 +725,7 @@ impl Launcher {
             generation,
             focus,
             search,
+            search_frame,
             nav,
             selected: StableSelection::default(),
             motion: PageMotion::new(0.0, 0),
@@ -1295,7 +1306,7 @@ impl Launcher {
     }
     fn flush_query(&mut self, cx: &App) {
         self.search_task = None;
-        let value = self.search.read(cx).field.text().to_owned();
+        let value = self.search.read(cx).value().to_string();
         if self.session.borrow().model.query() != value.trim() {
             self.apply_query(&value, cx.background_executor().now());
         }
@@ -1311,7 +1322,7 @@ impl Launcher {
         self.clear_folder();
         self.menu = None;
         self.search_task = None;
-        self.search.update(cx, |f, cx| f.set_text("", w, cx));
+        self.search.update(cx, |f, cx| f.set_value("", w, cx));
         w.focus(&self.focus, cx);
         cx.notify();
     }
@@ -1416,8 +1427,9 @@ impl Launcher {
         }
     }
     fn commit_rename_now(&mut self, cx: &mut Context<Self>) {
-        if let Some((id, field)) = self.rename.take() {
-            let value = field.read(cx).field.text().to_owned();
+        if let Some(draft) = self.rename.take() {
+            let id = draft.folder;
+            let value = draft.state.read(cx).value().to_string();
             self.rename_sub = None;
             self.session.borrow_mut().edit(|m| {
                 m.rename_folder(&id, &value);
@@ -1428,26 +1440,25 @@ impl Launcher {
         let Some(row) = self.session.borrow().model.row(id) else {
             return;
         };
+        let font = px(folder::name_font(&self.metrics(w)) as f32);
         let field = cx.new(|cx| {
-            let mut f = TextField::default();
-            f.maximum_length = 64;
-            f.font_size = folder::name_font(&self.metrics(w)) as f32;
-            f.set_text(row.name);
-            TextFieldView::new(f, w, cx)
+            InputState::new(w, cx)
+                .default_value(row.name)
+                .validate(|s, _| s.chars().count() <= 64)
         });
+        let frame = cx.new(|cx| FieldFrame::input(&field, tr("Folder name"), cx).font_size(font));
         let id = id.to_owned();
-        let sub = cx.subscribe_in(&field, w, |v, field, e: &TextFieldEvent, w, cx| {
-            if matches!(
-                e,
-                TextFieldEvent::Accepted | TextFieldEvent::EditingFinished
-            ) {
-                let value = field.read(cx).field.text().to_owned();
-                if let Some((id, _)) = v.rename.take() {
-                    v.session.borrow_mut().edit(|m| {
-                        m.rename_folder(&id, &value);
-                    });
-                }
-                v.rename_sub = None;
+        let sub = cx.subscribe_in(&field, w, |v, field, e: &InputEvent, w, cx| {
+            let Some(draft) = &v.rename else { return };
+            if draft.state.entity_id() != field.entity_id() {
+                return;
+            }
+            let accepted =
+                matches!(e, InputEvent::PressEnter { .. }) && !field.read(cx).is_composing();
+            let blurred =
+                matches!(e, InputEvent::Blur) && draft.frame.read(cx).context_menu(cx).is_none();
+            if accepted || blurred {
+                v.commit_rename_now(cx);
                 w.focus(&v.focus, cx);
                 cx.notify();
             }
@@ -1455,7 +1466,11 @@ impl Launcher {
         if self.folder.as_deref() != Some(&id) {
             self.open_folder(&id, cx.background_executor().now());
         }
-        self.rename = Some((id, field.clone()));
+        self.rename = Some(RenameDraft {
+            folder: id,
+            state: field.clone(),
+            frame,
+        });
         self.rename_sub = Some(sub);
         w.focus(&field.read(cx).focus_handle(cx), cx);
         cx.notify();
@@ -1599,6 +1614,16 @@ impl Launcher {
             cx.stop_propagation();
             return;
         }
+        // A composition is owned by the native text input. Do not dismiss the
+        // launcher, navigate items or launch a result on an IME commit key.
+        if self.search.read(cx).is_composing()
+            || self
+                .rename
+                .as_ref()
+                .is_some_and(|draft| draft.state.read(cx).is_composing())
+        {
+            return;
+        }
         if key == "escape" {
             self.indicator_owner = None;
             if self.menu.take().is_some() {
@@ -1706,6 +1731,11 @@ impl Launcher {
             return;
         }
         if matches!(key, "enter" | "return" | "numpadenter" | "keypadenter") {
+            // Focused editor submits through its PressEnter event; there must
+            // never be a second activation from the launcher's capture handler.
+            if search_focused && key == "enter" {
+                return;
+            }
             self.flush_query(cx);
             self.activate_selected(w, cx);
             cx.stop_propagation();
@@ -1734,8 +1764,8 @@ impl Launcher {
                 .or(fallback)
                 .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
             {
-                let value = format!("{}{text}", self.search.read(cx).field.text());
-                self.search.update(cx, |f, cx| f.set_text(value, w, cx));
+                let value = format!("{}{text}", self.search.read(cx).value());
+                self.search.update(cx, |f, cx| f.replace_all(value, w, cx));
                 w.focus(&self.search.read(cx).focus_handle(cx), cx);
                 cx.stop_propagation();
                 cx.notify();
@@ -2369,9 +2399,12 @@ impl Launcher {
             && self.session.borrow().model.category() == id;
         let target = id.to_owned();
         let icon = glyph_name(category_glyph(id));
-        let el = div()
-            .id(format!("category-{id}"))
-            .role(Role::Button)
+        let title = category_label(id);
+        // Keyboard focus belongs to the launcher/search, not each category.
+        // Preserve that ownership while exposing a named semantic button.
+        let el = Button::new(format!("category-{id}"))
+            .focusable(false)
+            .accessibility_label(title.clone())
             .aria_selected(selected)
             .relative()
             .h(px(height as f32))
@@ -2384,17 +2417,9 @@ impl Launcher {
             .rounded(px(7.))
             .cursor_pointer()
             .hover(move |s| s.bg(Rgba::from(theme.highlight.with_alpha(0.11))))
+            .justify_start()
             .child(Icon::new(icon, 20.).element(cx))
-            .child(
-                label(
-                    category_label(id),
-                    13,
-                    if selected { 600 } else { 400 },
-                    w,
-                    cx,
-                )
-                .flex_1(),
-            )
+            .child(label(title, 13, if selected { 600 } else { 400 }, w, cx).flex_1())
             .on_click(cx.listener(move |v, _, w, cx| v.select_category(&target, w, cx)));
         if selected {
             el.bg(Rgba::from(theme.highlight.with_alpha(0.20)))
@@ -2786,13 +2811,13 @@ impl Launcher {
                     .on_drop(cx.listener(|v, item: &DragItem, w, cx| v.drop_active(item, w, cx))),
             )
             .child(panel);
-        let title = if let Some((_, field)) = &self.rename {
+        let title = if let Some(draft) = &self.rename {
             place_box(div(), g.title)
                 .occlude()
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(field.clone())
+                .child(draft.frame.clone())
                 .into_any_element()
         } else {
             let folder = id.to_owned();
@@ -3135,15 +3160,19 @@ impl Render for Launcher {
                 cx,
             ));
         }
-        // Use Toolkit's real editable field (native IME and selection). The
-        // pinned Toolkit's width/height are intrinsic; exact source resizing
-        // requires the later field primitive extension, not a painted fake.
+        // The editor owns IME and selection. The presentation follows the
+        // launcher metrics rather than the previous fixed-width field.
         root = root.child(
             place(div(), m.search_row)
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(self.search.clone()),
+                .child(
+                    div()
+                        .w(px(m.search_field_width.max(0) as f32))
+                        .max_w_full()
+                        .child(self.search_frame.clone()),
+                ),
         );
         if let Some(status) = status {
             root = root.child(

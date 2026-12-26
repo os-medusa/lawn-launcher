@@ -147,11 +147,11 @@ There are concrete dependencies outside this repository:
   preserve its presentation-generation checks; do not silently replace the
   ordinary Launcher's crate or infer authority from the inherited descriptor
   itself. A genuinely native layer is not an ordinary xdg toplevel.
-- **Toolkit control dimensions and native drag:** the pinned actual
-  `TextFieldView` computes width `max(200, prompt + margins)` and fixes height
-  at 35 logical px; source search width, height and glyph sizes are responsive.
-  Add explicit per-instance geometry and retained IME/caret layout, not an
-  scaled painted imitation. GPUI's stock Div drag threshold is fixed at 2
+- **Toolkit control dimensions and native drag:** the Base editor supplies
+  actual text input, IME and selection. The Toolkit search frame now receives
+  the source width, colors, text size and insets. Height, caret and glyph placement
+  at each output scale still need a native run, not a scaled painted imitation.
+  GPUI's stock Div drag threshold is fixed at 2
   logical px; original LaunchpadCell starts icon-only drag at 10 logical px.
   Exact native icon drag requires a real per-control admission threshold,
   image/hotspot and pointer/touch capture tied to the same-client role. Do not

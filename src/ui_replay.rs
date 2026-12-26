@@ -916,11 +916,10 @@ fn actual_folder_name_escape_discards_and_outside_press_commits() {
         v.rename
             .as_ref()
             .unwrap()
-            .1
+            .state
             .read(cx)
-            .field
-            .text()
-            .to_owned()
+            .value()
+            .to_string()
     });
     assert_ne!(draft, "Tools");
     w.simulate_keystroke("escape");
@@ -945,11 +944,10 @@ fn actual_folder_name_escape_discards_and_outside_press_commits() {
         v.rename
             .as_ref()
             .unwrap()
-            .1
+            .state
             .read(cx)
-            .field
-            .text()
-            .to_owned()
+            .value()
+            .to_string()
     });
     assert_ne!(draft, "Tools");
     click(&mut w, 5., 5., MouseButton::Left);
