@@ -13,6 +13,8 @@ Classic follows the 800×500 windowed fork; FullScreen follows the original
 responsive full-output grid, not just a maximized Classic sidebar. Both use
 the authoritative Lawn Toolkit installed application catalog, Unicode search,
 shared ordered layout/folders/new badges, and distinct provider preferences.
+Both have source-timed root/folder pages, modal folder animation and transactional
+local reorder/merge with cancellation, tested using real headless widget input.
 Classic exposes Favorites and populated categories; Favorites are independent
 of Dock pins. Source references and limitations are in
 [parity.md](docs/parity.md); the proposed privileged integration and real native acceptance are in [native-integration.md](docs/native-integration.md). **Initial standalone implementation, not yet a
@@ -72,7 +74,8 @@ theme = "system" # system | light | dark
 
 Absent preferences use system appearance; absent shared file starts at the
 first complete catalog scan. Normal layout changes use private 0600 TOML,
-directory lock, exact generation compare-and-swap and atomic replacement.
+directory lock (explicit release before descriptor close), exact generation
+compare-and-swap and atomic replacement.
 Absent applications retain dormant positions and folder membership. Malformed
 or stale state is not silently overwritten; a rejected edit reloads available
 state and reports the error. There is no global selected-provider setting,

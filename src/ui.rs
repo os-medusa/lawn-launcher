@@ -6,6 +6,8 @@ use crate::{
     Mode, Variant,
     catalog::{self, Catalog, Update},
     config::{Paths, Snapshot, ThemePreference},
+    drag::{DragTiming, DropTarget, TimedAction},
+    folder::{self, BoxF, FolderGeometry, FolderMotion},
     metrics::{Direction, Margins, Metrics, Rect, pages_for},
     model::{ALL, FAVORITES, Layout, Model, Row},
     motion::{PageMotion, SwipeEnd, SwipeSource},
@@ -59,6 +61,7 @@ struct Session {
     home: usize,
     status: Option<String>,
     launching: Option<(String, u64)>,
+    drag_base: Option<(u64, Layout)>,
     events: async_channel::Sender<Event>,
 }
 impl Session {
@@ -90,6 +93,7 @@ impl Session {
             home: 0,
             status: None,
             launching: None,
+            drag_base: None,
             events,
         })
     }
@@ -111,7 +115,7 @@ impl Session {
         self.model.set_query(&query);
     }
     fn persist(&mut self, previous: Layout) {
-        if self.preview || self.model.layout() == &previous {
+        if self.preview || self.drag_base.is_some() || self.model.layout() == &previous {
             return;
         }
         let (Some(paths), Some(snapshot)) = (&self.paths, &self.snapshot) else {
@@ -136,6 +140,31 @@ impl Session {
                 ));
             }
         }
+    }
+    fn begin_drag(&mut self, generation: u64, id: &str) -> bool {
+        if self.drag_base.is_some() || self.model.row(id).is_none() {
+            return false;
+        }
+        let base = self.model.layout().clone();
+        if !self.model.begin_reorder() {
+            return false;
+        }
+        self.drag_base = Some((generation, base));
+        true
+    }
+    fn finish_drag(&mut self, generation: u64, keep: bool) {
+        if self
+            .drag_base
+            .as_ref()
+            .is_none_or(|(g, _)| *g != generation)
+        {
+            return;
+        }
+        let (_, base) = self.drag_base.take().unwrap();
+        self.model.end_reorder(keep);
+        // Persist only final structure; concurrent catalog/new/favorites edits
+        // survived Model::end_reorder and must not be lost on cancellation.
+        self.persist(base);
     }
     fn edit(&mut self, f: impl FnOnce(&mut Model)) {
         let old = self.model.layout().clone();
@@ -287,7 +316,8 @@ fn request(req: Request, cx: &mut App) {
                 task.detach();
             }
             if let Some(h) = handle {
-                let _ = h.update(cx, |v, w, _| {
+                let _ = h.update(cx, |v, w, cx| {
+                    v.cancel_drag(w, cx);
                     v.store_home();
                     w.remove_window();
                 });
@@ -300,6 +330,10 @@ fn open(generation: u64, cx: &mut App) {
     let session = cx.global::<Owner>().session.clone();
     let (kind, preview) = {
         let mut s = session.borrow_mut();
+        if let Some((g, _)) = s.drag_base.as_ref() {
+            let g = *g;
+            s.finish_drag(g, false);
+        }
         s.refresh_layout();
         s.model.select_category(ALL);
         (s.kind, s.preview)
@@ -519,6 +553,20 @@ struct DragItem {
 }
 struct DragBadge {
     label: String,
+    _release: Subscription,
+}
+#[derive(Clone, Debug)]
+struct PaintedCell {
+    id: String,
+    slot: BoxF,
+    icon: BoxF,
+    folder: Option<String>,
+}
+struct LiveDrag {
+    id: String,
+    serial: u64,
+    timing: DragTiming,
+    position: Point<Pixels>,
 }
 impl Render for DragBadge {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
@@ -542,6 +590,14 @@ struct Launcher {
     frame_pending: bool,
     painted_extent: (i32, i32),
     painted_root_tiles: Vec<(f64, f64, f64, f64)>,
+    painted_cells: Vec<PaintedCell>,
+    painted_folder_panel: Option<BoxF>,
+    folder_motion: FolderMotion,
+    folder_pages: PageMotion,
+    closing_folder: Option<String>,
+    drag: Option<LiveDrag>,
+    drag_serial: u64,
+    drag_task: Option<Task<()>>,
     folder: Option<String>,
     folder_page: usize,
     folder_selected: Option<usize>,
@@ -551,8 +607,6 @@ struct Launcher {
     menu: Option<Menu>,
     menu_index: usize,
     search_task: Option<Task<()>>,
-    scroll: f32,
-    last_scroll: Option<Instant>,
     _search_sub: Subscription,
     _release: Subscription,
     _activation: Subscription,
@@ -598,6 +652,7 @@ impl Launcher {
             _ => {}
         });
         let release = cx.on_release(move |v, cx| {
+            v.session.borrow_mut().finish_drag(generation, false);
             // Neither a stale completion nor a stale view destruction may
             // change the current generation's view or stored home page.
             let o = cx.global_mut::<Owner>();
@@ -616,6 +671,7 @@ impl Launcher {
             w.defer(cx, move |w, cx| {
                 let _ = weak.update(cx, |v, cx| {
                     if !w.is_window_active()
+                        && v.drag.is_none()
                         && v.menu.is_none()
                         && v.rename.is_none()
                         && v.search.read(cx).context_menu().is_none()
@@ -643,6 +699,14 @@ impl Launcher {
             frame_pending: false,
             painted_extent: (0, 0),
             painted_root_tiles: Vec::new(),
+            painted_cells: Vec::new(),
+            painted_folder_panel: None,
+            folder_motion: FolderMotion::default(),
+            folder_pages: PageMotion::new(0., 0),
+            closing_folder: None,
+            drag: None,
+            drag_serial: 0,
+            drag_task: None,
             folder: None,
             folder_page: 0,
             folder_selected: None,
@@ -652,8 +716,6 @@ impl Launcher {
             menu: None,
             menu_index: 0,
             search_task: None,
-            scroll: 0.,
-            last_scroll: None,
             _search_sub: search_sub,
             _release: release,
             _activation: activation,
@@ -706,7 +768,11 @@ impl Launcher {
     }
     fn schedule_frame(&mut self, w: &Window, cx: &mut Context<Self>) {
         // One frame callback only while a slide is active, none when idle.
-        if self.motion.animating() && !self.frame_pending {
+        if (self.motion.animating()
+            || self.folder_motion.animating()
+            || self.folder_pages.animating())
+            && !self.frame_pending
+        {
             self.frame_pending = true;
             let weak = cx.weak_entity();
             w.on_next_frame(move |_, cx| {
@@ -725,7 +791,12 @@ impl Launcher {
             .any(|&(left, top, right, bottom)| x >= left && x < right && y >= top && y < bottom)
     }
     fn background_hit(&mut self, point: Point<Pixels>, w: &Window, now: Instant) -> bool {
-        if self.folder.is_some() || self.menu.is_some() || self.rename.is_some() {
+        if self.folder.is_some()
+            || self.closing_folder.is_some()
+            || self.drag.is_some()
+            || self.menu.is_some()
+            || self.rename.is_some()
+        {
             return false;
         }
         let m = self.metrics(w);
@@ -744,6 +815,24 @@ impl Launcher {
     }
     fn pointer_down(&mut self, e: &gpui::MouseDownEvent, w: &Window, cx: &mut Context<Self>) {
         let now = cx.background_executor().now();
+        if self.folder.is_some() && self.drag.is_none() && self.menu.is_none() {
+            let (x, y) = (
+                f32::from(e.position.x) as f64,
+                f32::from(e.position.y) as f64,
+            );
+            if self.painted_folder_panel.is_some_and(|r| r.contains(x, y))
+                && !self
+                    .painted_cells
+                    .iter()
+                    .any(|c| c.folder.is_some() && c.slot.contains(x, y))
+                && self.rename.is_none()
+            {
+                if self.folder_pages.begin_swipe(SwipeSource::Pointer, x, now) {
+                    cx.stop_propagation();
+                }
+            }
+            return;
+        }
         if self.background_hit(e.position, w, now)
             && self
                 .motion
@@ -753,6 +842,24 @@ impl Launcher {
         }
     }
     fn pointer_move(&mut self, e: &gpui::MouseMoveEvent, w: &Window, cx: &mut Context<Self>) {
+        if self.folder_pages.pressed() {
+            let now = cx.background_executor().now();
+            if e.pressed_button != Some(MouseButton::Left) {
+                self.cancel_pointer(w, cx);
+                return;
+            }
+            if self.folder_pages.update_swipe(
+                SwipeSource::Pointer,
+                f32::from(e.position.x) as f64,
+                now,
+            ) {
+                self.folder_identity.clear();
+                self.folder_selected = None;
+                cx.stop_propagation();
+                cx.notify();
+            }
+            return;
+        }
         if !self.motion.pressed() {
             return;
         }
@@ -772,6 +879,15 @@ impl Launcher {
         }
     }
     fn cancel_pointer(&mut self, w: &Window, cx: &mut Context<Self>) {
+        if self.folder_pages.pressed() {
+            self.folder_pages
+                .cancel_swipe(cx.background_executor().now());
+            self.folder_page = self.folder_pages.page().unwrap_or(0);
+            self.folder_identity.clear();
+            self.folder_selected = None;
+            cx.notify();
+            return;
+        }
         if !self.motion.pressed() {
             return;
         }
@@ -786,6 +902,21 @@ impl Launcher {
         cx.notify();
     }
     fn pointer_up(&mut self, e: &gpui::MouseUpEvent, w: &mut Window, cx: &mut Context<Self>) {
+        if self.folder_pages.pressed() {
+            let outcome = self.folder_pages.end_swipe(
+                SwipeSource::Pointer,
+                f32::from(e.position.x) as f64,
+                cx.background_executor().now(),
+            );
+            if let SwipeEnd::Settled { page } = outcome {
+                self.folder_page = page;
+                self.folder_identity.clear();
+                self.folder_selected = None;
+            }
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
         if !self.motion.pressed() {
             return;
         }
@@ -815,8 +946,85 @@ impl Launcher {
             SwipeEnd::Ignored => {}
         }
     }
-    fn apply_query(&mut self, value: &str, now: Instant) {
+    fn folder_geometry(&self, m: &Metrics, count: usize, w: &Window, cx: &App) -> FolderGeometry {
+        // Same 400-weight family as Toolkit Label. Source TextField baseline
+        // is centered line-box ascent; platform font rasterization may differ.
+        let mut font = gpui::Font::default();
+        let family = &Theme::current(cx).font_family;
+        if !family.is_empty() {
+            font.family = family.clone().into();
+        }
+        let text = w.text_system();
+        let id = text.resolve_font(&font);
+        let size = px(folder::name_font(m) as f32);
+        let a = f32::from(text.ascent(id, size)) as f64;
+        let d = f32::from(text.descent(id, size)).abs() as f64;
+        FolderGeometry::new(m, count, (folder::name_height(m) - a - d) / 2. + a)
+    }
+    fn open_folder(&mut self, id: &str, now: Instant) {
+        let from = self
+            .painted_cells
+            .iter()
+            .find(|c| c.folder.is_none() && c.id == id)
+            .map(|c| c.icon);
+        self.folder = Some(id.to_owned());
+        self.closing_folder = None;
+        self.folder_motion.open(from, now);
+        self.folder_pages = PageMotion::new(0., 0);
+        self.folder_page = 0;
+        self.folder_selected = None;
+        self.folder_identity.clear();
+    }
+    fn clear_folder(&mut self) {
         self.folder = None;
+        self.closing_folder = None;
+        self.folder_motion.reset();
+        self.folder_pages = PageMotion::new(0., 0);
+        self.folder_identity.clear();
+        self.folder_selected = None;
+        self.rename = None;
+        self.rename_sub = None;
+    }
+    fn dismiss_folder(&mut self, now: Instant) {
+        if let Some(id) = self.folder.take() {
+            self.closing_folder = Some(id);
+            self.folder_motion.dismiss(now);
+            self.folder_pages.finish(now);
+            self.folder_identity.clear();
+            self.folder_selected = None;
+            self.rename = None;
+            self.rename_sub = None;
+        }
+    }
+    fn sync_folder_pages(&mut self, g: &FolderGeometry, now: Instant) {
+        self.folder_page = self.folder_page.min(g.pages - 1);
+        self.folder_pages.set_layout(g.panel.w, g.pages, now);
+        if !self.folder_pages.swiping() && self.folder_pages.page() != Some(self.folder_page) {
+            self.folder_pages.jump_to_page(self.folder_page, now);
+        }
+    }
+    fn folder_turn(&mut self, page: usize, w: &Window, cx: &mut Context<Self>) {
+        let Some(id) = self.folder.clone() else {
+            return;
+        };
+        let Some(row) = self.session.borrow().model.row(&id) else {
+            return;
+        };
+        let g = self.folder_geometry(&self.metrics(w), row.children.len(), w, cx);
+        let now = cx.background_executor().now();
+        self.sync_folder_pages(&g, now);
+        if self.folder_pages.go_to_page(page, now) {
+            self.folder_page = self.folder_pages.page().unwrap_or(0);
+            self.folder_identity.clear();
+            self.folder_selected = None;
+            cx.notify();
+        }
+    }
+    fn apply_query(&mut self, value: &str, now: Instant) {
+        if self.drag.is_some() {
+            return;
+        }
+        self.clear_folder();
         self.rename = None;
         self.rename_sub = None;
         self.menu = None;
@@ -845,8 +1053,7 @@ impl Launcher {
         self.motion.finish(now);
         self.motion.jump_to_page(self.nav.page, now);
         self.selected.clear();
-        self.folder_identity.clear();
-        self.folder = None;
+        self.clear_folder();
         self.menu = None;
         self.search_task = None;
         self.search.update(cx, |f, cx| f.set_text("", w, cx));
@@ -854,6 +1061,9 @@ impl Launcher {
         cx.notify();
     }
     fn activate(&mut self, id: &str, w: &mut Window, cx: &mut Context<Self>) {
+        if self.closing_folder.is_some() || self.drag.is_some() || self.folder_pages.pressed() {
+            return;
+        }
         self.menu = None;
         if self
             .session
@@ -862,10 +1072,7 @@ impl Launcher {
             .row(id)
             .is_some_and(|r| r.is_folder())
         {
-            self.folder = Some(id.to_owned());
-            self.folder_page = 0;
-            self.folder_selected = None;
-            self.folder_identity.clear();
+            self.open_folder(id, cx.background_executor().now());
             self.rename = None;
             self.rename_sub = None;
             w.focus(&self.focus, cx);
@@ -879,6 +1086,13 @@ impl Launcher {
         cx.notify();
     }
     fn reconcile_after_model_change(&mut self, w: &Window, cx: &mut Context<Self>) {
+        let invalid = self.drag.as_ref().is_some_and(|d| {
+            self.session.borrow().model.row(&d.id).is_none()
+                || self.session.borrow().model.filtered()
+        });
+        if invalid {
+            self.finish_drag(false, cx);
+        }
         self.menu = None;
         self.menu_index = 0;
         let m = self.metrics(w);
@@ -894,7 +1108,7 @@ impl Launcher {
                 .row(&id)
                 .filter(|r| r.is_folder());
             if let Some(row) = folder {
-                let (_, fcap) = folder_capacity(&m);
+                let (_, fcap) = folder::capacity(&m, row.children.len());
                 self.folder_page = self
                     .folder_page
                     .min(pages_for(row.children.len(), fcap).saturating_sub(1));
@@ -902,10 +1116,7 @@ impl Launcher {
                     self.folder_identity
                         .resolve(&row.children, self.folder_page, fcap);
             } else {
-                self.folder = None;
-                self.rename = None;
-                self.rename_sub = None;
-                self.folder_selected = None;
+                self.clear_folder();
                 self.folder_identity = StableSelection::Invalidated;
             }
         }
@@ -921,15 +1132,12 @@ impl Launcher {
                 .row(&folder)
                 .filter(|r| r.is_folder());
             let Some(row) = row else {
-                self.folder = None;
-                self.rename = None;
-                self.rename_sub = None;
-                self.folder_selected = None;
+                self.clear_folder();
                 self.folder_identity = StableSelection::Invalidated;
                 cx.notify();
                 return;
             };
-            let (_, cap) = folder_capacity(&m);
+            let (_, cap) = folder::capacity(&m, row.children.len());
             self.folder_page = self
                 .folder_page
                 .min(pages_for(row.children.len(), cap).saturating_sub(1));
@@ -952,12 +1160,23 @@ impl Launcher {
             self.activate(&row.id, w, cx);
         }
     }
+    fn commit_rename_now(&mut self, cx: &mut Context<Self>) {
+        if let Some((id, field)) = self.rename.take() {
+            let value = field.read(cx).field.text().to_owned();
+            self.rename_sub = None;
+            self.session.borrow_mut().edit(|m| {
+                m.rename_folder(&id, &value);
+            });
+        }
+    }
     fn rename(&mut self, id: &str, w: &mut Window, cx: &mut Context<Self>) {
         let Some(row) = self.session.borrow().model.row(id) else {
             return;
         };
         let field = cx.new(|cx| {
             let mut f = TextField::default();
+            f.maximum_length = 64;
+            f.font_size = folder::name_font(&self.metrics(w)) as f32;
             f.set_text(row.name);
             TextFieldView::new(f, w, cx)
         });
@@ -978,7 +1197,9 @@ impl Launcher {
                 cx.notify();
             }
         });
-        self.folder = Some(id.clone());
+        if self.folder.as_deref() != Some(&id) {
+            self.open_folder(&id, cx.background_executor().now());
+        }
         self.rename = Some((id, field.clone()));
         self.rename_sub = Some(sub);
         w.focus(&field.read(cx).focus_handle(cx), cx);
@@ -1063,7 +1284,7 @@ impl Launcher {
                 self.session.borrow_mut().edit(|m| {
                     m.ungroup(&id);
                 });
-                self.folder = None;
+                self.clear_folder();
             }
             Action::RemoveFromFolder(id) => self.session.borrow_mut().edit(|m| {
                 m.remove_from_folder(&id);
@@ -1087,7 +1308,11 @@ impl Launcher {
         self.reconcile_after_model_change(w, cx);
     }
     fn open_menu(&mut self, target: MenuTarget, position: Point<Pixels>, cx: &mut Context<Self>) {
-        if self.motion.pressed() {
+        if self.motion.pressed()
+            || self.folder_pages.pressed()
+            || self.closing_folder.is_some()
+            || self.drag.is_some()
+        {
             return;
         }
         self.menu = Some(Menu { target, position });
@@ -1100,7 +1325,19 @@ impl Launcher {
         // A background press owns its release. A concurrent keyboard input
         // must not create a child popup, change the selected row or steal it.
         // Escape still dismisses/cancels the whole current view.
-        if self.motion.pressed() && key != "escape" {
+        if self.drag.is_some() {
+            if key == "escape" {
+                self.cancel_drag(w, cx);
+            }
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+        if self.closing_folder.is_some() {
+            cx.stop_propagation();
+            return;
+        }
+        if (self.motion.pressed() || self.folder_pages.pressed()) && key != "escape" {
             cx.stop_propagation();
             return;
         }
@@ -1108,9 +1345,10 @@ impl Launcher {
             if self.menu.take().is_some() {
             } else if self.rename.take().is_some() {
                 self.rename_sub = None;
+                self.dismiss_folder(cx.background_executor().now());
                 w.focus(&self.focus, cx);
-            } else if self.folder.take().is_some() {
-                self.folder_selected = None;
+            } else if self.folder.is_some() {
+                self.dismiss_folder(cx.background_executor().now());
                 w.focus(&self.focus, cx);
             } else {
                 self.store_home();
@@ -1169,7 +1407,7 @@ impl Launcher {
             self.flush_query(cx);
             if let Some(id) = &self.folder {
                 if let Some(f) = self.session.borrow().model.row(id) {
-                    let (cols, cap) = folder_capacity(&metrics);
+                    let (cols, cap) = folder::capacity(&metrics, f.children.len());
                     self.folder_page = self
                         .folder_page
                         .min(pages_for(f.children.len(), cap).saturating_sub(1));
@@ -1186,6 +1424,8 @@ impl Launcher {
                     ) {
                         self.folder_selected = Some(i);
                         self.folder_page = i / cap;
+                        let now = cx.background_executor().now();
+                        self.folder_pages.go_to_page(self.folder_page, now);
                         self.folder_identity.capture(&f.children, Some(i));
                     }
                 }
@@ -1244,7 +1484,11 @@ impl Launcher {
         }
     }
     fn wheel(&mut self, e: &gpui::ScrollEvent, w: &Window, cx: &mut Context<Self>) {
-        if self.motion.pressed() {
+        if self.motion.pressed()
+            || self.folder_pages.pressed()
+            || self.closing_folder.is_some()
+            || self.drag.is_some()
+        {
             cx.stop_propagation();
             return;
         }
@@ -1259,25 +1503,12 @@ impl Launcher {
             gpui::ScrollDelta::Pages(p) => (-120.0 * p.x as f64, -120.0 * p.y as f64),
         };
         if let Some(id) = self.folder.clone() {
-            if self
-                .last_scroll
-                .is_none_or(|t| now.duration_since(t) > Duration::from_millis(250))
-            {
-                self.scroll = 0.;
-            }
-            self.last_scroll = Some(now);
-            self.scroll += if y != 0.0 { y as f32 } else { x as f32 };
-            if self.scroll.abs() >= 120.0 {
-                let next = self.scroll > 0.;
-                self.scroll = 0.;
-                if let Some(row) = self.session.borrow().model.row(&id) {
-                    let (_, cap) = folder_capacity(&m);
-                    self.folder_page = (if next {
-                        self.folder_page + 1
-                    } else {
-                        self.folder_page.saturating_sub(1)
-                    })
-                    .min(pages_for(row.children.len(), cap).saturating_sub(1));
+            let row = self.session.borrow().model.row(&id);
+            if let Some(row) = row {
+                let g = self.folder_geometry(&m, row.children.len(), w, cx);
+                self.sync_folder_pages(&g, now);
+                if self.folder_pages.wheel(x, y, now) {
+                    self.folder_page = self.folder_pages.page().unwrap_or(0);
                     self.folder_selected = None;
                     self.folder_identity.clear();
                     cx.notify();
@@ -1304,52 +1535,331 @@ impl Launcher {
             cx.stop_propagation();
         }
     }
-    fn drop_item(
+    fn start_drag(
         &mut self,
-        drag: &DragItem,
-        target: &str,
-        rect: Rect,
-        screen_offset_x: f64,
+        item: &DragItem,
+        position: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) -> Option<u64> {
+        if item.generation != self.generation
+            || self.drag.is_some()
+            || self.motion.pressed()
+            || self.folder_pages.pressed()
+            || self.closing_folder.is_some()
+            || self.menu.is_some()
+            || self.rename.is_some()
+        {
+            return None;
+        }
+        if !self
+            .session
+            .borrow_mut()
+            .begin_drag(self.generation, &item.id)
+        {
+            return None;
+        }
+        self.drag_serial = self.drag_serial.wrapping_add(1);
+        let serial = self.drag_serial;
+        self.drag = Some(LiveDrag {
+            id: item.id.clone(),
+            serial,
+            timing: DragTiming::default(),
+            position,
+        });
+        self.selected.clear();
+        self.folder_identity.clear();
+        self.folder_selected = None;
+        cx.notify();
+        Some(serial)
+    }
+    fn finish_drag(&mut self, keep: bool, cx: &mut Context<Self>) {
+        if self.drag.take().is_none() {
+            return;
+        }
+        self.drag_task = None;
+        self.session.borrow_mut().finish_drag(self.generation, keep);
+        self.menu = None;
+        cx.notify();
+    }
+    fn cancel_drag(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.drag.is_some() {
+            self.finish_drag(false, cx);
+            cx.stop_active_drag(w);
+            self.reconcile_after_model_change(w, cx);
+        }
+    }
+    fn drag_target(&self, id: &str, position: Point<Pixels>, m: &Metrics) -> DropTarget {
+        if self.painted_extent != (m.width, m.height) {
+            return DropTarget::Outside;
+        }
+        let x = f32::from(position.x) as f64;
+        let y = f32::from(position.y) as f64;
+        if x < 0. || y < 0. || x >= m.width as f64 || y >= m.height as f64 {
+            return DropTarget::Outside;
+        }
+        let s = self.session.borrow();
+        if s.model.filtered() || s.model.row(id).is_none() {
+            return DropTarget::Outside;
+        }
+        if let Some(folder) = self.folder.as_deref() {
+            let Some(panel) = self.painted_folder_panel else {
+                return DropTarget::Outside;
+            };
+            if !panel.contains(x, y) {
+                return DropTarget::Outside;
+            }
+            let scale =
+                panel.w / (m.columns.clamp(1, 4) * m.cell_width + 2 * m.cell_spacing) as f64;
+            let side = (m.cell_spacing as f64 + (m.cell_width - m.icon_size) as f64 / 2.) * scale;
+            let page = self.folder_page;
+            let pages = self.folder_pages.total_pages();
+            if x < panel.x + side && page > 0 {
+                return DropTarget::Edge(-1);
+            }
+            if x >= panel.right() - side && page + 1 < pages {
+                return DropTarget::Edge(1);
+            }
+            return self
+                .painted_cells
+                .iter()
+                .rev()
+                .find(|c| {
+                    c.folder.as_deref() == Some(folder)
+                        && c.slot.contains(x, y)
+                        && c.id != id
+                        && s.model.folder_of(&c.id) == Some(folder)
+                })
+                .map_or(DropTarget::Empty, |c| DropTarget::Reorder(c.id.clone()));
+        }
+        let left = m.grid_area.x as f64;
+        let right = m.grid_area.right() as f64;
+        let page = self.nav.page;
+        let pages = pages_for(s.rows().len(), m.page_count.max(1) as usize);
+        if pages > 1 {
+            if x >= left - m.outer_margin_h as f64 && x < left + 7. {
+                return if page > 0 {
+                    DropTarget::Edge(-1)
+                } else {
+                    DropTarget::Empty
+                };
+            }
+            if x >= right - 7. && x <= right + m.outer_margin_h as f64 {
+                return if page + 1 < pages {
+                    DropTarget::Edge(1)
+                } else {
+                    DropTarget::Empty
+                };
+            }
+        }
+        if !point_in(m.grid_area, x, y) {
+            return DropTarget::Outside;
+        }
+        let Some(c) = self.painted_cells.iter().rev().find(|c| {
+            c.folder.is_none()
+                && c.slot.contains(x, y)
+                && c.id != id
+                && s.model.row(&c.id).is_some()
+                && s.model.folder_of(&c.id).is_none()
+        }) else {
+            return DropTarget::Empty;
+        };
+        if s.model.app(id).is_some() && c.icon.contains(x, y) {
+            DropTarget::Merge(c.id.clone())
+        } else {
+            DropTarget::Reorder(c.id.clone())
+        }
+    }
+    fn update_drag(
+        &mut self,
+        item: &DragItem,
+        position: Point<Pixels>,
         w: &Window,
         cx: &mut Context<Self>,
     ) {
-        if drag.generation != self.generation
-            || drag.id == target
-            || self.session.borrow().model.filtered()
+        if !self
+            .drag
+            .as_ref()
+            .is_some_and(|d| d.id == item.id && item.generation == self.generation)
         {
             return;
         }
-        let x = f32::from(w.mouse_position().x) as f64;
-        let left = rect.x as f64 + screen_offset_x;
-        let center = x > left + rect.w as f64 * 0.25 && x < left + rect.w as f64 * 0.75;
-        let old_layout = self.session.borrow().model.layout().clone();
-        self.session.borrow_mut().edit(|m| {
-            if center && m.folder_of(&drag.id).is_none() && m.folder_of(target).is_none() {
-                if m.row(target).is_some_and(|r| r.is_folder()) {
-                    m.move_to_folder(&drag.id, target);
-                } else if !m.row(&drag.id).is_some_and(|r| r.is_folder()) {
-                    let label = m.new_folder_name(&tr("New Folder"));
-                    m.merge_named(&drag.id, target, &label);
-                } else {
-                    m.reorder(&drag.id, Some(target));
-                }
-            } else {
-                m.reorder(&drag.id, Some(target));
-            }
-        });
-        if self.session.borrow().model.layout() != &old_layout {
-            self.motion.mark_reorder(cx.background_executor().now());
+        let m = self.metrics(w);
+        if self.painted_extent != (m.width, m.height) {
+            self.leave_drag_target(w, cx);
+            return;
         }
+        if let Some(folder) = self.folder.clone() {
+            let (x, y) = (f32::from(position.x) as f64, f32::from(position.y) as f64);
+            if self
+                .painted_folder_panel
+                .is_some_and(|panel| !panel.contains(x, y))
+            {
+                let detached = {
+                    let mut s = self.session.borrow_mut();
+                    s.model.folder_of(&item.id) == Some(folder.as_str())
+                        && s.model.remove_from_folder(&item.id)
+                };
+                if detached {
+                    self.clear_folder();
+                    self.drag.as_mut().unwrap().timing.clear();
+                }
+            }
+        }
+        let target = self.drag_target(&item.id, position, &m);
+        let d = self.drag.as_mut().unwrap();
+        d.position = position;
+        if d.timing.update(target, cx.background_executor().now()) {
+            self.arm_drag_timer(w, cx);
+            cx.notify();
+        }
+    }
+    fn leave_drag_target(&mut self, w: &Window, cx: &mut Context<Self>) {
+        // The platform can send MouseExited without a final move. Do not
+        // let a stationary edge/hover timer mutate the model after leaving.
+        if let Some(d) = self.drag.as_mut() {
+            d.timing.clear();
+            self.drag_task = None;
+            cx.notify();
+        }
+        self.cancel_pointer(w, cx);
+    }
+    fn arm_drag_timer(&mut self, w: &Window, cx: &mut Context<Self>) {
+        self.drag_task = None;
+        let Some((serial, deadline)) = self
+            .drag
+            .as_ref()
+            .and_then(|d| d.timing.deadline().map(|deadline| (d.serial, deadline)))
+        else {
+            return;
+        };
+        let delay = deadline.saturating_duration_since(cx.background_executor().now());
+        self.drag_task = Some(cx.spawn_in(w, async move |weak, cx| {
+            cx.background_executor().timer(delay).await;
+            let _ = weak.update_in(cx, |v, w, cx| v.drag_timeout(serial, w, cx));
+        }));
+    }
+    fn reorder_to(&mut self, id: &str, target: &str) -> bool {
+        let mut s = self.session.borrow_mut();
+        let rows = if let Some(folder) = s.model.folder_of(id) {
+            let Some(f) = s.model.row(folder) else {
+                return false;
+            };
+            f.children
+        } else {
+            s.rows()
+        };
+        let Some(from) = rows.iter().position(|r| r.id == id) else {
+            return false;
+        };
+        let Some(to) = rows.iter().position(|r| r.id == target) else {
+            return false;
+        };
+        if from == to {
+            return false;
+        }
+        // Source Model::move uses destination index (after removal), not
+        // insert-before the original target when moving forwards.
+        let before = if from < to {
+            rows.get(to + 1)
+        } else {
+            rows.get(to)
+        }
+        .map(|r| r.id.as_str());
+        s.model.reorder(id, before)
+    }
+    fn drag_timeout(&mut self, serial: u64, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(d) = self.drag.as_ref().filter(|d| d.serial == serial) else {
+            return;
+        };
+        let id = d.id.clone();
+        let position = d.position;
+        if !cx.has_active_drag() {
+            self.cancel_drag(w, cx);
+            return;
+        }
+        let current = self.drag_target(&id, position, &self.metrics(w));
+        let now = cx.background_executor().now();
+        let d = self.drag.as_mut().unwrap();
+        if d.timing.update(current, now) {
+            self.arm_drag_timer(w, cx);
+            cx.notify();
+            return;
+        }
+        let settling = self.motion.settling(now) || self.folder_pages.settling(now);
+        let action = d.timing.tick(now, settling);
+        match action {
+            Some(TimedAction::Reorder(target)) => {
+                if self.reorder_to(&id, &target) {
+                    if self.folder.is_some() {
+                        self.folder_pages.mark_reorder(now)
+                    } else {
+                        self.motion.mark_reorder(now)
+                    }
+                    self.reconcile_after_model_change(w, cx);
+                }
+            }
+            Some(TimedAction::Page(side)) => {
+                if self.folder.is_some() {
+                    let page = self.folder_page.saturating_add_signed(side as isize);
+                    self.folder_turn(page, w, cx);
+                } else {
+                    let page = self.nav.page.saturating_add_signed(side as isize);
+                    self.turn_page(page, w, cx);
+                }
+            }
+            None => {}
+        }
+        self.arm_drag_timer(w, cx);
+        cx.notify();
+    }
+    fn drop_active(&mut self, item: &DragItem, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(d) = self
+            .drag
+            .as_ref()
+            .filter(|d| d.id == item.id && item.generation == self.generation)
+        else {
+            return;
+        };
+        let id = d.id.clone();
+        self.update_drag(item, w.mouse_position(), w, cx);
+        let target = self.drag_target(&id, w.mouse_position(), &self.metrics(w));
+        let keep = target != DropTarget::Outside;
+        let changed = match target {
+            DropTarget::Merge(target) => {
+                let mut s = self.session.borrow_mut();
+                let label = s.model.new_folder_name(&tr("New Folder"));
+                s.model.merge_named(&id, &target, &label).is_some()
+            }
+            DropTarget::Reorder(target) => {
+                // Original drop applies a pending hover only. A completed
+                // timed reorder must not be applied a second time.
+                if self
+                    .drag
+                    .as_ref()
+                    .is_some_and(|d| d.timing.deadline().is_some())
+                {
+                    self.reorder_to(&id, &target)
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        };
+        if changed {
+            let now = cx.background_executor().now();
+            if self.folder.is_some() {
+                self.folder_pages.mark_reorder(now)
+            } else {
+                self.motion.mark_reorder(now)
+            }
+        }
+        self.finish_drag(keep, cx);
         cx.stop_propagation();
         self.reconcile_after_model_change(w, cx);
     }
 }
 fn point_in(r: Rect, x: f64, y: f64) -> bool {
     x >= r.x as f64 && x < r.right() as f64 && y >= r.y as f64 && y < r.bottom() as f64
-}
-fn folder_capacity(m: &Metrics) -> (usize, usize) {
-    let columns = m.columns.clamp(1, 4) as usize;
-    (columns, columns * (m.rows - 1).max(1) as usize)
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct CategoryGlyph {
@@ -1450,6 +1960,24 @@ fn category_glyph(id: &str) -> CategoryGlyph {
 }
 fn category_label(id: &str) -> String {
     tr(category_glyph(id).label)
+}
+fn place_box(d: gpui::Div, r: BoxF) -> gpui::Div {
+    d.absolute()
+        .left(px(r.x as f32))
+        .top(px(r.y as f32))
+        .w(px(r.w.max(0.) as f32))
+        .h(px(r.h.max(0.) as f32))
+}
+fn scaled_metrics(m: &Metrics, scale: f64) -> Metrics {
+    let mut n = m.clone();
+    let sz = |v: i32| ((v as f64 * scale).round() as i32).max(1);
+    n.icon_size = sz(m.icon_size);
+    n.selection_width = sz(m.selection_width);
+    n.label_pixel_size = sz(m.label_pixel_size);
+    n.label_line_height = sz(m.label_line_height);
+    n.cell_padding_v = (m.cell_padding_v as f64 * scale).round() as i32;
+    n.cell_spacing = sz(m.cell_spacing);
+    n
 }
 fn place(d: gpui::Div, r: Rect) -> gpui::Div {
     d.absolute()
@@ -1561,7 +2089,7 @@ impl Launcher {
         m: &Metrics,
         selected: bool,
         draw_offset: (f64, f64),
-        screen_offset_x: f64,
+        _screen_offset_x: f64,
         w: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -1594,7 +2122,6 @@ impl Launcher {
         text.set_text_alignment(TextAlignment::Center);
         let id = row.id.clone();
         let menu_id = id.clone();
-        let target = id.clone();
         let drag = DragItem {
             id: id.clone(),
             label: row.name.clone(),
@@ -1660,16 +2187,39 @@ impl Launcher {
         if selected {
             tile = tile.bg(Rgba::from(theme.text.with_alpha(0.13)));
         }
-        if !self.session.borrow().model.filtered() {
+        if let Some(d) = self.drag.as_ref() {
+            if d.id == row.id {
+                tile = tile.opacity(0.35);
+            } else if matches!(d.timing.target(),DropTarget::Merge(id) if id==&row.id) {
+                tile = tile.bg(Rgba::from(theme.highlight.with_alpha(0.24)));
+            }
+        }
+        if !self.session.borrow().model.filtered() && self.closing_folder.is_none() {
+            let weak = cx.weak_entity();
             tile = tile
-                .on_drag(drag, |item, _, _, cx| {
-                    cx.new(|_| DragBadge {
-                        label: item.label.clone(),
+                .on_drag(drag, move |item, _, w, cx| {
+                    let serial = weak
+                        .update(cx, |v, cx| v.start_drag(item, w.mouse_position(), cx))
+                        .ok()
+                        .flatten();
+                    let ending = weak.clone();
+                    let label = item.label.clone();
+                    if serial.is_some() {
+                        let _ =
+                            weak.update(cx, |v, cx| v.update_drag(item, w.mouse_position(), w, cx));
+                    }
+                    cx.new(|cx| DragBadge {
+                        label,
+                        _release: cx.on_release(move |_, cx| {
+                            let _ = ending.update(cx, |v, cx| {
+                                if serial.is_some() && v.drag.as_ref().map(|d| d.serial) == serial {
+                                    v.finish_drag(false, cx);
+                                }
+                            });
+                        }),
                     })
                 })
-                .on_drop(cx.listener(move |v, item: &DragItem, w, cx| {
-                    v.drop_item(item, &target, rect, screen_offset_x, w, cx)
-                }));
+                .on_drop(cx.listener(|v, item: &DragItem, w, cx| v.drop_active(item, w, cx)));
         }
         tile.into_any_element()
     }
@@ -1682,118 +2232,185 @@ impl Launcher {
     ) -> Option<AnyElement> {
         let row = self.session.borrow().model.row(id)?;
         let theme = Theme::current(cx).clone();
-        let (columns, cap) = folder_capacity(m);
-        let pages = pages_for(row.children.len(), cap).max(1);
-        self.folder_page = self.folder_page.min(pages - 1);
-        self.folder_selected = self
-            .folder_identity
-            .resolve(&row.children, self.folder_page, cap);
-        let rows = cap / columns;
-        let cw = m.cell_width.min((m.content.w / columns as i32).max(1));
-        let ch = m.cell_height;
-        let panelw = (cw * columns as i32 + 36).min(m.width - 16).max(1);
-        let panelh = (ch * rows as i32 + 68).min(m.height - 16).max(1);
-        let rect = Rect::new(
-            (m.width - panelw) / 2,
-            (m.height - panelh) / 2,
-            panelw,
-            panelh,
-        );
-        let mut panel = place(div(), rect)
+        let g = self.folder_geometry(m, row.children.len(), w, cx);
+        let now = cx.background_executor().now();
+        self.sync_folder_pages(&g, now);
+        self.folder_selected =
+            self.folder_identity
+                .resolve(&row.children, self.folder_page, g.capacity);
+        let panelbox = self.folder_motion.panel(g.panel);
+        let scale = (panelbox.w / g.panel.w).max(0.001);
+        let progress = self.folder_motion.progress().clamp(0., 1.) as f32;
+        let interactive = self.folder.is_some();
+        self.painted_folder_panel = Some(panelbox);
+        let mut panel = place_box(div(), panelbox)
             .id("folder-panel")
             .occlude()
-            .rounded(px(18.))
+            .overflow_hidden()
+            .rounded(px((m.icon_size as f64 * 0.3).round() as f32 * scale as f32))
             .bg(Rgba::from(theme.second_background));
-        panel = if let Some((_, field)) = &self.rename {
-            panel.child(
-                div()
-                    .absolute()
-                    .top(px(8.))
-                    .w_full()
-                    .flex()
-                    .justify_center()
-                    .child(field.clone()),
+        // GPUI does not expose general subtree transform on Div. Scale and
+        // translate actual cell geometry/label/icon metrics, so input follows
+        // painted positions. Pixel-exact transformed glyphs remain native QA.
+        let sm = scaled_metrics(m, scale);
+        for visible in self.folder_pages.visible_pages(now) {
+            let start = visible.page * g.capacity;
+            for (i, child) in row.children.iter().skip(start).take(g.capacity).enumerate() {
+                let slot = g.cell(m, i, visible.x).scaled_in(g.panel, panelbox);
+                if slot.right() <= panelbox.x || slot.x >= panelbox.right() {
+                    continue;
+                }
+                let icon = BoxF::new(
+                    slot.x + (slot.w - sm.icon_size as f64) / 2.,
+                    slot.y + sm.cell_padding_v.max(0) as f64,
+                    sm.icon_size as f64,
+                    sm.icon_size as f64,
+                );
+                self.painted_cells.push(PaintedCell {
+                    id: child.id.clone(),
+                    slot,
+                    icon,
+                    folder: Some(id.to_owned()),
+                });
+                let r = Rect::new(0, 0, slot.w.round() as i32, slot.h.round() as i32);
+                panel = panel.child(self.tile(
+                    child,
+                    r,
+                    &sm,
+                    self.folder_selected == Some(start + i),
+                    (slot.x - panelbox.x, slot.y - panelbox.y),
+                    slot.x,
+                    w,
+                    cx,
+                ));
+            }
+        }
+        panel = panel
+            .on_scroll(cx.listener(|v, e: &gpui::ScrollEvent, w, cx| v.wheel(e, w, cx)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|v, e: &gpui::MouseDownEvent, w, cx| v.pointer_down(e, w, cx)),
             )
+            .on_mouse_move(
+                cx.listener(|v, e: &gpui::MouseMoveEvent, w, cx| v.pointer_move(e, w, cx)),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|v, e: &gpui::MouseUpEvent, w, cx| v.pointer_up(e, w, cx)),
+            )
+            .on_drop(cx.listener(|v, item: &DragItem, w, cx| v.drop_active(item, w, cx)));
+        let mut overlay = div()
+            .absolute()
+            .size_full()
+            .occlude()
+            .opacity(progress)
+            .on_scroll(cx.listener(|v, e: &gpui::ScrollEvent, w, cx| v.wheel(e, w, cx)))
+            .on_mouse_move(
+                cx.listener(|v, e: &gpui::MouseMoveEvent, w, cx| v.pointer_move(e, w, cx)),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|v, e: &gpui::MouseUpEvent, w, cx| v.pointer_up(e, w, cx)),
+            )
+            .child(
+                div()
+                    .id("folder-dismiss")
+                    .absolute()
+                    .size_full()
+                    .bg(Rgba::from(theme.text.with_alpha(0.15)))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|v, _, w, cx| {
+                            if v.folder.is_some() && v.drag.is_none() && !v.folder_pages.pressed() {
+                                v.commit_rename_now(cx);
+                                v.dismiss_folder(cx.background_executor().now());
+                                w.focus(&v.focus, cx);
+                                cx.notify();
+                            }
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .on_drop(cx.listener(|v, item: &DragItem, w, cx| v.drop_active(item, w, cx))),
+            )
+            .child(panel);
+        let title = if let Some((_, field)) = &self.rename {
+            place_box(div(), g.title)
+                .occlude()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(field.clone())
+                .into_any_element()
         } else {
             let folder = id.to_owned();
-            panel.child(
-                center_label(row.name, 18, w, cx)
-                    .absolute()
-                    .top(px(10.))
-                    .w_full()
-                    .h(px(30.))
-                    .id("folder-title")
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |v, _, w, cx| v.rename(&folder, w, cx))),
-            )
+            place_box(center_label(row.name, folder::name_font(m), w, cx), g.title)
+                .id("folder-title")
+                .occlude()
+                .cursor_pointer()
+                .on_click(cx.listener(move |v, _, w, cx| {
+                    if v.folder.as_deref() == Some(&folder)
+                        && v.drag.is_none()
+                        && !v.folder_pages.pressed()
+                    {
+                        v.rename(&folder, w, cx)
+                    }
+                }))
+                .into_any_element()
         };
-        let start = self.folder_page * cap;
-        for (i, child) in row.children.iter().skip(start).take(cap).enumerate() {
-            let r = Rect::new(
-                (panelw - cw * columns as i32) / 2 + (i % columns) as i32 * cw,
-                42 + (i / columns) as i32 * ch,
-                cw,
-                ch,
-            );
-            panel = panel.child(self.tile(
-                child,
-                r,
-                m,
-                self.folder_selected == Some(start + i),
-                (0., 0.),
-                rect.x as f64,
-                w,
-                cx,
-            ));
-        }
-        if pages > 1 {
-            let mut dots = div()
-                .absolute()
-                .bottom(px(8.))
-                .w_full()
+        overlay = overlay.child(title);
+        if g.pages > 1 {
+            let dot = m.indicator_dot_size.max(1) as f32;
+            let spacing = (dot * 1.4 + 0.5).floor();
+            let mut dots = place_box(div(), g.indicator)
+                .id("folder-indicator")
+                .occlude()
                 .flex()
+                .items_center()
                 .justify_center()
-                .gap(px(8.));
-            for p in 0..pages {
+                .gap(px(spacing))
+                .on_click(cx.listener(move |v, e: &gpui::ClickEvent, w, cx| {
+                    if v.drag.is_some() || v.folder_pages.pressed() {
+                        return;
+                    }
+                    let x = f32::from(e.position().x) as f64 - g.indicator.x;
+                    // Original picker includes half of the space on both sides of each dot.
+                    for p in 0..g.pages {
+                        let left = 6. + p as f64 * (dot + spacing) as f64;
+                        if x >= left - spacing as f64 / 2.
+                            && x < left + dot as f64 + spacing as f64 / 2.
+                        {
+                            v.folder_turn(p, w, cx);
+                            break;
+                        }
+                    }
+                    cx.stop_propagation();
+                }));
+            for p in 0..g.pages {
                 dots = dots.child(
                     div()
                         .id(("folder-page", p))
-                        .size(px(9.))
-                        .rounded(px(4.5))
+                        .size(px(dot))
+                        .rounded(px(dot / 2.))
                         .bg(Rgba::from(theme.text.with_alpha(
                             if p == self.folder_page { 0.85 } else { 0.28 },
-                        )))
-                        .on_click(cx.listener(move |v, _, _, cx| {
-                            v.folder_page = p;
-                            v.folder_selected = None;
-                            v.folder_identity.clear();
-                            cx.notify();
-                        })),
+                        ))),
                 );
             }
-            panel = panel.child(dots);
+            overlay = overlay.child(dots);
         }
-        Some(
-            div()
-                .absolute()
-                .size_full()
-                .occlude()
-                .child(
-                    div()
-                        .id("folder-dismiss")
-                        .absolute()
-                        .size_full()
-                        .bg(Rgba::from(theme.text.with_alpha(0.15)))
-                        .on_click(cx.listener(|v, _, _, cx| {
-                            v.folder = None;
-                            v.rename = None;
-                            v.rename_sub = None;
-                            cx.notify();
-                        })),
-                )
-                .child(panel)
-                .into_any_element(),
-        )
+        if !interactive {
+            // A closing overlay remains modal and cannot reactivate a tile or
+            // expose root input before the last closing frame.
+            overlay = overlay.child(
+                div()
+                    .absolute()
+                    .size_full()
+                    .occlude()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation()),
+            );
+        }
+        Some(overlay.into_any_element())
     }
 }
 
@@ -1821,6 +2438,12 @@ impl Render for Launcher {
         self.nav.selected = self.selected.resolve(&rows, self.nav.page, capacity);
         self.painted_extent = (m.width, m.height);
         self.painted_root_tiles.clear();
+        self.painted_cells.clear();
+        self.painted_folder_panel = None;
+        self.folder_motion.sample(now);
+        if self.closing_folder.is_some() && !self.folder_motion.animating() {
+            self.clear_folder();
+        }
         let mut root = div()
             .id("lawn-launcher")
             .relative()
@@ -1835,6 +2458,11 @@ impl Render for Launcher {
             .rounded(px(if kind == Variant::Classic { 18. } else { 0. }))
             .capture_key_down(cx.listener(|v, e: &gpui::KeyDownEvent, w, cx| v.key(e, w, cx)))
             .on_scroll(cx.listener(|v, e: &gpui::ScrollEvent, w, cx| v.wheel(e, w, cx)))
+            .on_drag_move(cx.listener(|v, e: &gpui::DragMoveEvent<DragItem>, w, cx| {
+                let item = e.drag(cx).clone();
+                v.update_drag(&item, e.event.position, w, cx);
+            }))
+            .on_drop(cx.listener(|v, item: &DragItem, w, cx| v.drop_active(item, w, cx)))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|v, e: &gpui::MouseDownEvent, w, cx| v.pointer_down(e, w, cx)),
@@ -1848,8 +2476,33 @@ impl Render for Launcher {
             )
             .on_mouse_up_out(
                 MouseButton::Left,
-                cx.listener(|v, _, w, cx| v.cancel_pointer(w, cx)),
+                cx.listener(|v, e: &gpui::MouseUpEvent, w, cx| {
+                    if v.folder_pages.pressed() {
+                        v.pointer_up(e, w, cx)
+                    } else {
+                        v.cancel_pointer(w, cx)
+                    }
+                }),
             );
+        // MouseExited is a window event, not a hovered-Div event. GPUI's
+        // ordinary on_mouse_exit checks a current hover hitbox after exit,
+        // so it may miss this event. Paint a no-hitbox canvas to install the
+        // capture listener for the actual window, without any idle redraw.
+        let weak = cx.weak_entity();
+        root = root.child(
+            gpui::canvas(
+                |_, _, _| (),
+                move |_, _, w, _| {
+                    w.on_mouse_event(move |_: &gpui::MouseExitEvent, phase, w, cx| {
+                        if phase == gpui::DispatchPhase::Capture {
+                            let _ = weak.update(cx, |v, cx| v.leave_drag_target(w, cx));
+                        }
+                    });
+                },
+            )
+            .absolute()
+            .size_full(),
+        );
         if kind == Variant::Classic {
             let title = if searching {
                 tr("Search results")
@@ -1951,6 +2604,20 @@ impl Render for Launcher {
                     let bottom = (r.bottom() as f64).min(m.grid_area.bottom() as f64);
                     if left < right && top < bottom {
                         self.painted_root_tiles.push((left, top, right, bottom));
+                        let slot =
+                            BoxF::new(r.x as f64 + page.x, r.y as f64, r.w as f64, r.h as f64);
+                        let icon = BoxF::new(
+                            slot.x + ((r.w - m.icon_size) as f64 / 2. + 0.5).floor(),
+                            slot.y + m.cell_padding_v.max(0) as f64,
+                            m.icon_size as f64,
+                            m.icon_size as f64,
+                        );
+                        self.painted_cells.push(PaintedCell {
+                            id: row.id.clone(),
+                            slot,
+                            icon,
+                            folder: None,
+                        });
                     }
                     grid = grid.child(self.tile(
                         row,
@@ -1966,7 +2633,6 @@ impl Render for Launcher {
             }
             root = root.child(grid);
         }
-        self.schedule_frame(w, cx);
         if pages > 1 {
             let mut dots = place(div(), m.indicator_row)
                 .flex()
@@ -2023,15 +2689,14 @@ impl Render for Launcher {
                     .child(status),
             );
         }
-        if let Some(id) = self.folder.clone() {
+        if let Some(id) = self.folder.clone().or_else(|| self.closing_folder.clone()) {
             if let Some(panel) = self.folder_panel(&id, &m, w, cx) {
                 root = root.child(panel)
             } else {
-                self.folder = None;
-                self.rename = None;
-                self.rename_sub = None;
+                self.clear_folder();
             }
         }
+        self.schedule_frame(w, cx);
         if let Some(menu) = self.menu.clone() {
             let items = self.menu_rows(&menu.target);
             let menuw = 220.min(m.width - 12).max(1);

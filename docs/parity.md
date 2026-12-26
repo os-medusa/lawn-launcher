@@ -47,12 +47,29 @@ The upstream and fork fixtures are distinct:
   authorize local pointer interaction. The compact category picker requires
   its own click press; a background swipe releasing over a header, tile or
   attempted overlay stays owned by the swipe and settles exactly once. Frame requests stop after the slide,
-  not an idle animation timer. GPUI Wayland notch lines map to source
+  not an idle animation timer. Folders now use dynamic visible rows (up to
+  four columns and one fewer row than the root), content-centered source
+  geometry, measured title baseline, 280/220 ms out-cubic opening/closing
+  from the actually painted icon, and the same clipped 300 ms page motion,
+  wheel and pointer swipe. The folder indicator uses the exact source dot
+  spacing, padding and half-spacing picker range, owns its click independently
+  of the dismiss backdrop, and folder name Escape/outside press respectively
+  discard/commit the draft. Closing keeps a modal input barrier through the
+  final frame. GPUI Wayland notch lines map to source
   value120; continuous scroll is a logical unit adapter, not raw touch. Desktop link for registered non-Bundle
-  desktop entry refuses overwrite. Local previews never launch applications
+  desktop entry refuses overwrite. Local GPUI drag runs one model reorder
+  transaction: 450 ms stable *non-icon* hover reorders to a destination
+  index, 600 ms edge dwell pages (repeats while held), actual icon drop merges
+  target-first, and canceled drag restores structure while preserving new
+  catalog/badges. Source merge is on drop, not a speculative hover mutation.
+  Source folder extraction and cancellation are implemented without nested
+  folders; only a completed gesture persists structure. Local previews never launch applications
   or write user state, and do not dismiss each other on activation.
 - Atomic shared TOML and per-provider theme settings; no reading or writing
-  old shell-owned personal layout. This is a clean new shared format.
+  old shell-owned personal layout. This is a clean new shared format. A scoped
+  directory lock explicitly unlocks before closing (even if another duplicate
+  of its open-file description remains temporarily alive); nonblocking CAS
+  and stale-state refusal are unchanged.
 
 ## Explicit not-yet-qualified boundaries
 
@@ -62,10 +79,10 @@ The upstream and fork fixtures are distinct:
 | Actual Classic compositor blur, panel stroke/dividers, precise color/contrast | Original glyphs, base palette and radius; normal Classic requests optional ordinary background blur, not proof of compositor blur. Pixel comparators against original/native capture not run. |
 | FullScreen actual wallpaper decode/shrink/blur/dimmer and current output/Dock margins | Responsive metrics and ordinary fullscreen request; neutral palette, no wallpaper scrape/guess. Later explicit read-only wallpaper/workarea/Dock data from compositor. Normal fullscreen is not a privileged desktop layer. |
 | Exact search field geometry and behavior on all output scales | Real pinned Toolkit field with native IME; its intrinsic 200×35 dimensions do not yet match responsive source field width/height. Left/right preserve text caret while field focused. FullScreen intentionally accepts non-Latin first search input rather than retaining upstream ASCII-only bug. Native keyboard/IME replay and translated strings remain unqualified. |
-| Folder popup, folder preview exact geometry/tween; drag hover merge 450ms, edge paging 600ms, original touch/long-press/drag multi-touch ownership | Root source page motion/timing and ordinary pointer flick/wheel/settle are implemented and exercised with actual GPUI TestPlatform input/frame callbacks. Real folders and basic mouse drag/drop; folder tween, delayed merge/edge drag, native raw touch and compositor drag MIME remain absent. GPUI's recognized scroll is not raw touch ownership; pure motion ownership tests are not native multi-touch proof. |
+| Folder popup/preview, hover reorder 450ms, edge paging 600ms, merge on drop, original touch/long-press/drag multi-touch ownership | Source folder geometry/timing, dynamic rows, open/close cubic and page tween, real modal pointer/wheel, local GPUI drag timers, extraction/rollback and merge-on-drop are exercised by actual GPUI TestPlatform. GPUI scales actual panel/cell layout instead of the original compositor subtree transform; font/icon rounding, folder preview artwork, 400ms moving-cell/reorder and merge visual animation, original drag image/hotspot/threshold, native raw touch and compositor drag MIME are not yet 1:1. GPUI's recognized scroll is not raw touch ownership; pure motion ownership tests are not native multi-touch proof. |
 | Exact context menu order and native popup input/keyboard focus; Dock send/remove via sole Dock authority | Functional same-window menu subset; send-to-desktop no-overwrite for registered .desktop entry. No direct Dock pin file edits or fake Dock state; need real owner API. |
 | Native launch token, external app-open new badge clear, timeout/unknown launch semantics | Bounded GIO accepted request vs direct handler dispatch, no shell, no unbounded wait. No fabricated activation token or external task registry; must consume compositor's actual launch activation authority and task notifications. |
-| Native look-and-feel and system appearance across all sessions | Actual headless GPUI TestPlatform widget draw/input and virtual-time frame replay now cover root and folder navigation, Cyrillic search, Favorites, menu, resize, real internal drag, normal/preview dismissal and transformed page hit-testing. No native Wayland window, touch, D-Bus delivery, paired pixel capture or hardware proof; [native acceptance contract](native-integration.md) gives precise supervisor/epoch/input boundaries. |
+| Native look-and-feel and system appearance across all sessions | Actual headless GPUI TestPlatform widget draw/input and virtual-time frame replay now cover root and folder navigation, Cyrillic search, Favorites, menu, resize, real internal drag including delayed reorder/edge paging and rollback, normal/preview dismissal, modal folder open/close and transformed page hit-testing. No native Wayland window, touch, D-Bus delivery, paired pixel capture or hardware proof; [native acceptance contract](native-integration.md) gives precise supervisor/epoch/input boundaries. |
 
 Do not remove the older compositor's launcher or change Dock/compositor provider
 selection until both real independent providers pass the native integration and

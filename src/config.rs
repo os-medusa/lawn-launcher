@@ -199,7 +199,18 @@ fn open_named_dir(parent: &File, name: &OsStr, create: bool) -> io::Result<Optio
         Err(err) => Err(err),
     }
 }
-fn lock(dir: &File, exclusive: bool) -> io::Result<()> {
+struct DirectoryLock<'a>(&'a File);
+impl Drop for DirectoryLock<'_> {
+    fn drop(&mut self) {
+        // flock is tied to an open-file description which can survive close
+        // briefly in a forked child. Release explicitly before closing ours.
+        // SAFETY: the borrowed directory FD is live for this guard.
+        unsafe {
+            libc::flock(self.0.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
+}
+fn lock(dir: &File, exclusive: bool) -> io::Result<DirectoryLock<'_>> {
     // LOCK_NB prevents an unresponsive peer from hanging the UI. The advisory
     // lock lives on this directory FD; no attacker-controlled lockfile.
     let operation = (if exclusive {
@@ -209,7 +220,7 @@ fn lock(dir: &File, exclusive: bool) -> io::Result<()> {
     }) | libc::LOCK_NB;
     // SAFETY: live descriptor, valid flock operation flags.
     if unsafe { libc::flock(dir.as_raw_fd(), operation) } == 0 {
-        Ok(())
+        Ok(DirectoryLock(dir))
     } else {
         Err(io::Error::last_os_error())
     }
@@ -354,7 +365,7 @@ impl Paths {
                 observed: None,
             });
         };
-        lock(&dir, false)?;
+        let _lock = lock(&dir, false)?;
         let name = c_name(OsStr::new(SHARED_FILE))?;
         let observed = observe(&dir, &name)?;
         let layout = observed
@@ -377,7 +388,7 @@ impl Paths {
         let Some(dir) = self.open_directory(false)? else {
             return Ok(Preferences::default());
         };
-        lock(&dir, false)?;
+        let _lock = lock(&dir, false)?;
         let observed = observe(&dir, &name)?;
         let value = observed
             .as_ref()
@@ -417,7 +428,7 @@ impl Paths {
                 observed: None,
             });
         };
-        lock(&dir, true)?;
+        let _lock = lock(&dir, true)?;
         self.check_binding(&dir)?;
         let directory = Identity::of(&dir)?;
         if expected.directory.is_some_and(|id| id != directory) {
@@ -1183,7 +1194,10 @@ mod tests {
         let initial = f.paths.load_layout().unwrap();
         let saved = f.paths.save_layout(&initial, &layout()).unwrap();
         let held = f.paths.open_directory(false).unwrap().unwrap();
-        lock(&held, true).unwrap();
+        let guard = lock(&held, true).unwrap();
+        // dup shares the same open-file description, just like an inherited
+        // FD during a concurrent fork/exec. Keep it live across guard drop.
+        let inherited = held.try_clone().unwrap();
         let mut changed = saved.layout.clone();
         changed.favorites.clear();
         assert_eq!(
@@ -1194,7 +1208,9 @@ mod tests {
             f.paths.load_layout().unwrap_err().kind(),
             io::ErrorKind::WouldBlock
         );
+        drop(guard);
         drop(held);
         assert_eq!(f.paths.load_layout().unwrap().layout, saved.layout);
+        drop(inherited);
     }
 }

@@ -2,6 +2,8 @@
 #[cfg(feature = "gui")]
 mod catalog;
 pub mod config;
+pub mod drag;
+pub mod folder;
 pub mod metrics;
 pub mod model;
 pub mod motion;

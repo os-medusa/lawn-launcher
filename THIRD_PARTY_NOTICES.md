@@ -9,6 +9,12 @@ dependency-preparation adaptations retain the MIT license of Lawn Dock
   os-medusa/cutefish-compositor b9331feaf41b332672d4f0d4302056552a5a8323,
   `src/shell/launchpad`. FullScreen: cutefishos/cutefish-compositor
   1140e1204f21f9ba75d1221a5c87db1da2d8cf66, same subtree.
+- Folder geometry/tween adapted from Copyright 2026 Sacha Grandcolas,
+  BSD-3-Clause, `launchpad_folder_view.cpp` in the two exact Cutefish references
+  above (windowed blob 4e095d00420cbdcd16d5610385729fee3f62cd30;
+  fullscreen blob 24e2198f6911a6c67136c57f517748fdd9a66305).
+  Drag timing comes from the same original LaunchpadView and the Lawn Rust
+  `launchpad_drag.rs` blob a8eb48c4906eeb13df24336736872b4a018b1716.
 - Current Rust port: os-medusa/lawn-compositor
   86927660c7290623300d660774ddb15ef24648cd,
   `src/shell/launchpad/launchpad_model.rs`, `launchpad_metrics.rs`,

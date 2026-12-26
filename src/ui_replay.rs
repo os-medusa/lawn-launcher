@@ -215,7 +215,11 @@ fn real_pointer_drop_merges_target_first_without_launch() {
     let (_app, mut w) = fixture(Variant::Classic, 800, 500, true, None);
     let m = Metrics::classic(800, 500);
     let from = center(m.cell_rect(0));
-    let target = center(m.cell_rect(2));
+    let slot = m.cell_rect(2);
+    let target = point(
+        px((slot.x + slot.w / 2) as f32),
+        px((slot.y + m.cell_padding_v + m.icon_size / 2) as f32),
+    );
     w.simulate_mouse_move(from);
     w.draw();
     w.simulate_mouse_down(from, MouseButton::Left);
@@ -519,4 +523,439 @@ fn owned_background_swipe_rejects_overlay_open_and_tile_release_launch() {
         w.read(|v, _| v.session.borrow().status.is_none()),
         "release of background swipe cannot activate a tile"
     );
+}
+
+fn painted_icon(w: &TestAppWindow<Launcher>, id: &str) -> Point<Pixels> {
+    w.read(|v, _| {
+        let c = v
+            .painted_cells
+            .iter()
+            .find(|c| c.id == id)
+            .expect("painted icon");
+        let (x, y) = c.icon.center();
+        point(px(x as f32), px(y as f32))
+    })
+}
+fn drag_move(w: &mut TestAppWindow<Launcher>, p: Point<Pixels>) {
+    w.simulate_event(MouseMoveEvent {
+        position: p,
+        modifiers: Default::default(),
+        pressed_button: Some(MouseButton::Left),
+    });
+    w.draw();
+}
+fn begin_drag(w: &mut TestAppWindow<Launcher>, p: Point<Pixels>, onto: Point<Pixels>) {
+    w.simulate_mouse_move(p);
+    w.draw();
+    w.simulate_mouse_down(p, MouseButton::Left);
+    drag_move(w, point(p.x + px(15.), p.y));
+    drag_move(w, onto);
+    assert!(w.read(|v, _| v.drag.is_some()));
+}
+#[test]
+fn actual_folder_open_and_close_transform_and_modal_fade_ends_frames() {
+    let (mut app, mut w) = fixture(Variant::Classic, 800, 500, true, None);
+    let origin = painted_icon(&w, "folder:1");
+    click(
+        &mut w,
+        f32::from(origin.x),
+        f32::from(origin.y),
+        MouseButton::Left,
+    );
+    assert_eq!(
+        w.read(|v, _| v.folder.as_deref().map(str::to_owned)),
+        Some("folder:1".into())
+    );
+    let first = w.read(|v, _| v.painted_folder_panel.unwrap());
+    assert!((first.center().0 - f32::from(origin.x) as f64).abs() < 1.);
+    assert!((first.center().1 - f32::from(origin.y) as f64).abs() < 1.);
+    advance_frame(&mut app, &mut w, folder::OPEN_DURATION / 2);
+    assert_eq!(w.read(|v, _| v.folder_motion.progress()), 0.875);
+    let mid = w.read(|v, _| v.painted_folder_panel.unwrap());
+    assert!(mid.w > first.w);
+    advance_frame(&mut app, &mut w, folder::OPEN_DURATION / 2);
+    let full = w.read(|v, _| v.painted_folder_panel.unwrap());
+    assert!(full.w > mid.w);
+    assert_eq!(
+        full.w,
+        (4 * Metrics::classic(800, 500).cell_width + 2 * Metrics::classic(800, 500).cell_spacing)
+            as f64
+    );
+    assert_eq!(deliver_frame(&mut app, &w), 0);
+    w.simulate_keystroke("escape");
+    w.draw();
+    assert!(w.read(|v, _| v.folder.is_none() && v.closing_folder.is_some()));
+    // Real modal closing blocks Enter from launching an underlying tile.
+    w.simulate_keystrokes("right enter");
+    w.draw();
+    assert!(w.read(|v, _| v.session.borrow().status.is_none()));
+    advance_frame(&mut app, &mut w, folder::CLOSE_DURATION / 2);
+    assert_eq!(w.read(|v, _| v.folder_motion.progress()), 0.125);
+    advance_frame(&mut app, &mut w, folder::CLOSE_DURATION / 2);
+    assert!(w.read(|v, _| v.closing_folder.is_none() && v.painted_folder_panel.is_none()));
+    assert_eq!(deliver_frame(&mut app, &w), 0);
+}
+#[test]
+fn actual_folder_paging_draws_neighbors_and_rejects_second_wheel_during_slide() {
+    let (mut app, mut w) = fixture(Variant::Classic, 800, 500, true, Some(35));
+    w.update(|v, _, cx| {
+        let mut s = v.session.borrow_mut();
+        let id = s.model.merge_named("app01", "app00", "Group").unwrap();
+        for i in 2..25 {
+            assert!(s.model.move_to_folder(&format!("app{i:02}"), &id));
+        }
+        cx.notify();
+    });
+    w.draw();
+    let id = ids(&w)[0].clone();
+    let p = painted_icon(&w, &id);
+    click(&mut w, f32::from(p.x), f32::from(p.y), MouseButton::Left);
+    advance_frame(&mut app, &mut w, folder::OPEN_DURATION);
+    let panel = w.read(|v, _| v.painted_folder_panel.unwrap());
+    let p = point(
+        px((panel.x + panel.w / 2.) as f32),
+        px((panel.y + panel.h / 2.) as f32),
+    );
+    w.simulate_mouse_move(p);
+    w.draw();
+    w.simulate_scroll(p, point(px(0.), px(-125.)));
+    w.draw();
+    assert_eq!(w.read(|v, _| v.folder_page), 1);
+    w.simulate_scroll(p, point(px(0.), px(-125.)));
+    w.draw();
+    assert_eq!(w.read(|v, _| v.folder_page), 1);
+    advance_frame(&mut app, &mut w, Duration::from_millis(150));
+    assert!((w.read(|v, _| v.folder_pages.content_x()) - panel.w / 2.).abs() < 0.01);
+    assert!(w.read(|v, _| {
+        v.painted_cells
+            .iter()
+            .any(|c| c.folder.is_some() && c.id == "app12")
+    }));
+    advance_frame(&mut app, &mut w, Duration::from_millis(150));
+    let target = painted_icon(&w, "app12");
+    click(
+        &mut w,
+        f32::from(target.x),
+        f32::from(target.y),
+        MouseButton::Left,
+    );
+    assert!(w.read(|v, _| {
+        v.session
+            .borrow()
+            .status
+            .as_ref()
+            .unwrap()
+            .contains("Application 12")
+    }));
+}
+#[test]
+fn actual_drag_hover_reorder_delayed_and_escape_rolls_back_with_new_catalog() {
+    let (app, mut w) = fixture(Variant::Classic, 800, 500, true, Some(35));
+    let original = ids(&w);
+    let m = Metrics::classic(800, 500);
+    let start = painted_icon(&w, "app00");
+    let r = m.cell_rect(2);
+    // Hover the slot, outside its icon rectangle: reorder, not merge.
+    let target = point(px((r.x + r.w / 2) as f32), px((r.bottom() - 2) as f32));
+    begin_drag(&mut w, start, target);
+    assert!(w.read(|v,_|matches!(v.drag.as_ref().unwrap().timing.target(),DropTarget::Reorder(id)if id=="app02")));
+    app.advance_clock(Duration::from_millis(449));
+    w.draw();
+    assert_eq!(ids(&w), original);
+    app.advance_clock(Duration::from_millis(1));
+    w.draw();
+    assert_eq!(&ids(&w)[..3], ["app01", "app02", "app00"]);
+    assert!(w.read(|v, _| v.session.borrow().model.has_active_reorder()));
+    // Simulate a genuine new catalog during drag; cancellation rolls back
+    // only the structural reorder, not new app and badge.
+    w.update(|v, w, cx| {
+        let apps = (0..36)
+            .map(|n| CatalogApp {
+                id: format!("app{n:02}"),
+                name: format!("Application {n:02}"),
+                categories: vec!["Utility".into()],
+                ..Default::default()
+            })
+            .collect();
+        v.session.borrow_mut().model.reconcile(apps);
+        v.reconcile_after_model_change(w, cx);
+    });
+    w.draw();
+    w.simulate_keystroke("escape");
+    w.draw();
+    let after = ids(&w);
+    assert_eq!(&after[..35], &original);
+    assert_eq!(after[35], "app35");
+    assert!(w.read(
+        |v, _| v.session.borrow().model.row("app35").unwrap().new_installed
+            && !v.session.borrow().model.has_active_reorder()
+            && v.drag.is_none()
+    ));
+}
+#[test]
+fn actual_drag_edge_waits_600ms_then_repeats_and_releases_on_valid_grid() {
+    let (mut app, mut w) = fixture(Variant::Classic, 800, 500, true, Some(60));
+    let original = ids(&w);
+    let m = Metrics::classic(800, 500);
+    let start = painted_icon(&w, "app00");
+    let edge = point(
+        px((m.grid_area.right() - 2) as f32),
+        px((m.grid_area.y + 10) as f32),
+    );
+    begin_drag(&mut w, start, edge);
+    assert!(w.read(|v, _| matches!(
+        v.drag.as_ref().unwrap().timing.target(),
+        DropTarget::Edge(1)
+    )));
+    app.advance_clock(Duration::from_millis(599));
+    w.draw();
+    assert_eq!(w.read(|v, _| v.nav.page), 0);
+    app.advance_clock(Duration::from_millis(1));
+    w.draw();
+    assert_eq!(w.read(|v, _| v.nav.page), 1);
+    advance_frame(&mut app, &mut w, Duration::from_millis(300));
+    app.advance_clock(Duration::from_millis(300));
+    w.draw();
+    assert_eq!(w.read(|v, _| v.nav.page), 2);
+    w.simulate_mouse_up(edge, MouseButton::Left);
+    w.draw();
+    assert!(w.read(|v, _| v.drag.is_none() && !v.session.borrow().model.has_active_reorder()));
+    assert_eq!(ids(&w), original);
+    app.advance_clock(Duration::from_secs(2));
+    w.draw();
+    assert_eq!(w.read(|v, _| v.nav.page), 2);
+}
+#[test]
+fn actual_icon_merge_does_not_fire_on_hover_only() {
+    let (app, mut w) = fixture(Variant::Classic, 800, 500, true, None);
+    let start = painted_icon(&w, "beta");
+    let target = painted_icon(&w, "alpha");
+    begin_drag(&mut w, start, target);
+    assert!(w.read(|v,_|matches!(v.drag.as_ref().unwrap().timing.target(),DropTarget::Merge(id)if id=="alpha")));
+    app.advance_clock(Duration::from_secs(2));
+    w.draw();
+    assert_eq!(ids(&w), ["beta", "folder:1", "alpha"]);
+    w.simulate_mouse_up(target, MouseButton::Left);
+    w.draw();
+    assert!(w.read(
+        |v, _| v.session.borrow().model.ordered_rows().iter().any(|r| {
+            r.children.iter().map(|c| c.id.as_str()).collect::<Vec<_>>() == ["alpha", "beta"]
+        }) && v.drag.is_none()
+    ));
+}
+
+#[test]
+fn actual_folder_background_swipe_releasing_outside_panel_settles_not_dismisses() {
+    let (mut app, mut w) = fixture(Variant::FullScreen, 1200, 720, true, Some(35));
+    w.update(|v, _, cx| {
+        let mut s = v.session.borrow_mut();
+        let id = s.model.merge_named("app01", "app00", "Group").unwrap();
+        for i in 2..26 {
+            assert!(s.model.move_to_folder(&format!("app{i:02}"), &id));
+        }
+        cx.notify();
+    });
+    w.draw();
+    let id = ids(&w)[0].clone();
+    let icon = painted_icon(&w, &id);
+    click(
+        &mut w,
+        f32::from(icon.x),
+        f32::from(icon.y),
+        MouseButton::Left,
+    );
+    advance_frame(&mut app, &mut w, folder::OPEN_DURATION);
+    let panel = w.read(|v, _| v.painted_folder_panel.unwrap());
+    let py = px((panel.y + 2.) as f32);
+    let press = point(px((panel.right() - 2.) as f32), py);
+    w.simulate_mouse_move(press);
+    w.draw();
+    w.simulate_mouse_down(press, MouseButton::Left);
+    assert!(w.read(|v, _| v.folder_pages.pressed()));
+    drag_move(&mut w, point(press.x - px(20.), py));
+    app.advance_clock(Duration::from_millis(30));
+    drag_move(&mut w, point(press.x - px(100.), py));
+    app.advance_clock(Duration::from_millis(30));
+    let outside = point(px((panel.x - 10.) as f32), py);
+    drag_move(&mut w, outside);
+    w.simulate_mouse_up(outside, MouseButton::Left);
+    w.draw();
+    assert!(w.read(|v, _| v.folder.as_deref() == Some(&id)
+        && !v.folder_pages.pressed()
+        && v.folder_page == 1));
+    advance_frame(&mut app, &mut w, Duration::from_millis(300));
+    assert_eq!(deliver_frame(&mut app, &w), 0);
+}
+#[test]
+fn actual_folder_extract_cancel_outside_window_restores_structure() {
+    let (mut app, mut w) = fixture(Variant::Classic, 800, 500, true, None);
+    let original = w.read(|v, _| v.session.borrow().model.layout().clone());
+    let icon = painted_icon(&w, "folder:1");
+    click(
+        &mut w,
+        f32::from(icon.x),
+        f32::from(icon.y),
+        MouseButton::Left,
+    );
+    advance_frame(&mut app, &mut w, folder::OPEN_DURATION);
+    let child = painted_icon(&w, "terminal");
+    let outside = point(px(550.), px(10.));
+    begin_drag(&mut w, child, outside);
+    assert!(w.read(
+        |v, _| v.folder.is_none() && v.session.borrow().model.folder_of("terminal").is_none()
+    ));
+    let beyond = point(px(900.), px(520.));
+    drag_move(&mut w, beyond);
+    w.simulate_mouse_up(beyond, MouseButton::Left);
+    w.draw();
+    app.advance_clock(Duration::from_millis(10));
+    w.draw();
+    assert!(w.read(|v, _| v.drag.is_none() && !v.session.borrow().model.has_active_reorder()));
+    assert_eq!(
+        w.read(|v, _| v.session.borrow().model.layout().clone()),
+        original
+    );
+}
+#[test]
+fn actual_timed_reorder_drop_does_not_apply_destination_twice() {
+    let (app, mut w) = fixture(Variant::Classic, 800, 500, true, Some(35));
+    let m = Metrics::classic(800, 500);
+    let r = m.cell_rect(2);
+    let target = point(px((r.x + r.w / 2) as f32), px((r.bottom() - 2) as f32));
+    let start = painted_icon(&w, "app00");
+    begin_drag(&mut w, start, target);
+    app.advance_clock(Duration::from_millis(450));
+    w.draw();
+    let intermediate = ids(&w);
+    assert_eq!(&intermediate[..3], ["app01", "app02", "app00"]);
+    w.simulate_mouse_up(target, MouseButton::Left);
+    w.draw();
+    assert_eq!(ids(&w), intermediate);
+    assert!(w.read(|v, _| v.drag.is_none() && !v.session.borrow().model.has_active_reorder()));
+}
+
+#[test]
+fn actual_drag_native_mouse_exit_event_stops_pending_edge_without_move() {
+    let (app, mut w) = fixture(Variant::Classic, 800, 500, true, Some(60));
+    let m = Metrics::classic(800, 500);
+    let edge = point(
+        px((m.grid_area.right() - 2) as f32),
+        px((m.grid_area.y + 10) as f32),
+    );
+    let from = painted_icon(&w, "app00");
+    begin_drag(&mut w, from, edge);
+    app.advance_clock(Duration::from_millis(300));
+    w.draw();
+    w.simulate_event(gpui::MouseExitEvent {
+        position: point(px(805.), edge.y),
+        pressed_button: Some(MouseButton::Left),
+        modifiers: Default::default(),
+    });
+    w.draw();
+    assert!(w.read(|v, _| v.drag.as_ref().unwrap().timing.deadline().is_none()));
+    app.advance_clock(Duration::from_secs(1));
+    w.draw();
+    assert_eq!(w.read(|v, _| v.nav.page), 0);
+    drag_move(&mut w, edge);
+    app.advance_clock(Duration::from_millis(599));
+    w.draw();
+    assert_eq!(w.read(|v, _| v.nav.page), 0);
+    app.advance_clock(Duration::from_millis(1));
+    w.draw();
+    assert_eq!(w.read(|v, _| v.nav.page), 1);
+    w.simulate_mouse_up(edge, MouseButton::Left);
+    w.draw();
+    assert!(w.read(|v, _| v.drag.is_none()));
+}
+#[test]
+fn actual_folder_indicator_owns_its_click_instead_of_backdrop() {
+    let (mut app, mut w) = fixture(Variant::Classic, 800, 500, true, Some(35));
+    w.update(|v, _, cx| {
+        let mut s = v.session.borrow_mut();
+        let id = s.model.merge_named("app01", "app00", "Group").unwrap();
+        for i in 2..25 {
+            assert!(s.model.move_to_folder(&format!("app{i:02}"), &id));
+        }
+        cx.notify();
+    });
+    w.draw();
+    let id = ids(&w)[0].clone();
+    let icon = painted_icon(&w, &id);
+    click(
+        &mut w,
+        f32::from(icon.x),
+        f32::from(icon.y),
+        MouseButton::Left,
+    );
+    advance_frame(&mut app, &mut w, folder::OPEN_DURATION);
+    let center = w.update(|v, w, cx| {
+        v.folder_geometry(&v.metrics(w), 25, w, cx)
+            .indicator
+            .center()
+    });
+    click(&mut w, center.0 as f32, center.1 as f32, MouseButton::Left);
+    assert!(w.read(|v, _| v.folder.as_deref() == Some(&id) && v.folder_page == 1));
+}
+#[test]
+fn actual_folder_name_escape_discards_and_outside_press_commits() {
+    let (mut app, mut w) = fixture(Variant::Classic, 800, 500, true, None);
+    let icon = painted_icon(&w, "folder:1");
+    click(
+        &mut w,
+        f32::from(icon.x),
+        f32::from(icon.y),
+        MouseButton::Left,
+    );
+    advance_frame(&mut app, &mut w, folder::OPEN_DURATION);
+    let title = w.update(|v, w, cx| v.folder_geometry(&v.metrics(w), 2, w, cx).title.center());
+    click(&mut w, title.0 as f32, title.1 as f32, MouseButton::Left);
+    assert!(w.read(|v, _| v.rename.is_some()));
+    w.simulate_keystroke("ctrl-a");
+    w.simulate_input("Replacement");
+    let draft = w.read(|v, cx| {
+        v.rename
+            .as_ref()
+            .unwrap()
+            .1
+            .read(cx)
+            .field
+            .text()
+            .to_owned()
+    });
+    assert_ne!(draft, "Tools");
+    w.simulate_keystroke("escape");
+    w.draw();
+    assert!(w.read(|v, _| v.folder.is_none()
+        && v.closing_folder.is_some()
+        && v.session.borrow().model.row("folder:1").unwrap().name == "Tools"));
+    advance_frame(&mut app, &mut w, folder::CLOSE_DURATION);
+    let icon = painted_icon(&w, "folder:1");
+    click(
+        &mut w,
+        f32::from(icon.x),
+        f32::from(icon.y),
+        MouseButton::Left,
+    );
+    advance_frame(&mut app, &mut w, folder::OPEN_DURATION);
+    click(&mut w, title.0 as f32, title.1 as f32, MouseButton::Left);
+    assert!(w.read(|v, _| v.rename.is_some()));
+    w.simulate_keystroke("ctrl-a");
+    w.simulate_input("Revised");
+    let draft = w.read(|v, cx| {
+        v.rename
+            .as_ref()
+            .unwrap()
+            .1
+            .read(cx)
+            .field
+            .text()
+            .to_owned()
+    });
+    assert_ne!(draft, "Tools");
+    click(&mut w, 5., 5., MouseButton::Left);
+    assert_eq!(
+        w.read(|v, _| v.session.borrow().model.row("folder:1").unwrap().name),
+        draft
+    );
+    assert!(w.read(|v, _| v.folder.is_none() && v.closing_folder.is_some()));
 }
