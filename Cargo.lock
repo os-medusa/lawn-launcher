@@ -3171,10 +3171,20 @@ dependencies = [
  "gpui-fast",
  "gpui-fast-platform",
  "icu_casemap",
+ "lawn-launcher-selection",
  "lawn-toolkit",
  "libc",
  "toml 0.9.12+spec-1.1.0",
  "zbus 5.19.0",
+]
+
+[[package]]
+name = "lawn-launcher-selection"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "tempfile",
+ "toml 0.9.12+spec-1.1.0",
 ]
 
 [[package]]

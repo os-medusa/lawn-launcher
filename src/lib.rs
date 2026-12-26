@@ -16,28 +16,7 @@ mod service;
 #[cfg(feature = "gui")]
 mod ui;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Variant {
-    Classic,
-    FullScreen,
-}
-impl Variant {
-    pub fn app_id(self) -> &'static str {
-        match self {
-            Self::Classic => config::CLASSIC_ID,
-            Self::FullScreen => config::FULLSCREEN_ID,
-        }
-    }
-    pub fn title(self) -> &'static str {
-        match self {
-            Self::Classic => "Lawn Launcher Classic",
-            Self::FullScreen => "Lawn Launcher FullScreen",
-        }
-    }
-    pub fn has_categories(self) -> bool {
-        self == Self::Classic
-    }
-}
+pub use lawn_launcher_selection::Variant;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
     Provider,

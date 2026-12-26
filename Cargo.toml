@@ -13,6 +13,7 @@ interaction-tests = ["gui", "gpui/test-support", "lawn-toolkit/gpui-test-support
 gui = ["dep:gpui", "dep:gpui_platform", "dep:lawn-toolkit", "dep:async-channel", "dep:zbus", "dep:icu_casemap"]
 
 [dependencies]
+lawn-launcher-selection = { path = "selection" }
 libc = "=0.2.192"
 toml = "=0.9.12"
 gpui = { package = "gpui-fast", version = "=0.1.24", default-features = false, optional = true }

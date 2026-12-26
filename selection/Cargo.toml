@@ -1,0 +1,29 @@
+[package]
+name = "lawn-launcher-selection"
+version = "0.1.0"
+edition = "2024"
+license = "BSD-3-Clause"
+description = "Headless Lawn launcher identities and user selection; no display or D-Bus runtime"
+publish = false
+
+[dependencies]
+libc = "=0.2.192"
+tempfile = "=3.27.0"
+toml = "=0.9.12"
+
+[features]
+bus = ["dep:zbus", "dep:async-io", "dep:futures-lite"]
+
+[dependencies.zbus]
+version = "=5.19.0"
+default-features = false
+features = ["async-io"]
+optional = true
+
+[dependencies.async-io]
+version = "=2.7.0"
+optional = true
+
+[dependencies.futures-lite]
+version = "=2.7.0"
+optional = true

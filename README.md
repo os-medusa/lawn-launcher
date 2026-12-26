@@ -79,8 +79,18 @@ directory lock (explicit release before descriptor close), exact generation
 compare-and-swap and atomic replacement.
 Absent applications retain dormant positions and folder membership. Malformed
 or stale state is not silently overwritten; a rejected edit reloads available
-state and reports the error. There is no global selected-provider setting,
-registry editor or implicit mutation of Dock configuration.
+state and reports the error. Lawn Settings and Dock use a separate file,
+`medusium/ru.medusium.lawn.LauncherSelection.toml`:
+
+```toml
+schema = 1
+provider = "ru.medusium.lawn.Launcher.Classic"
+```
+
+Use `ru.medusium.lawn.Launcher.FullScreen` for the fullscreen variant. Without
+this file Dock defaults to Classic. Direct launches of either binary ignore the
+selector; installing a provider does not change the preference. The tiny
+`selection/` crate is the shared contract; it brings no GPUI or D-Bus runtime.
 
 ## Provider contract
 

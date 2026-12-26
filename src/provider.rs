@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: BSD-3-Clause
 //! UI-thread visibility intent. Late async open completions cannot resurrect a hidden provider.
-pub const INTERFACE: &str = "ru.medusium.lawn.Launcher1";
-pub const OBJECT_PATH: &str = "/ru/medusium/lawn/Launcher";
+pub use lawn_launcher_selection::{INTERFACE, OBJECT_PATH};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Request {
     Show,

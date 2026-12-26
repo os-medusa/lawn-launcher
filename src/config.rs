@@ -24,8 +24,7 @@ use std::{
 };
 use toml::{Table, Value};
 
-pub const CLASSIC_ID: &str = "ru.medusium.lawn.Launcher.Classic";
-pub const FULLSCREEN_ID: &str = "ru.medusium.lawn.Launcher.FullScreen";
+pub use lawn_launcher_selection::{CLASSIC_ID, FULLSCREEN_ID};
 pub const SHARED_ID: &str = "ru.medusium.lawn.Launcher";
 const SHARED_FILE: &str = "ru.medusium.lawn.Launcher.toml";
 const MAX_BYTES: u64 = 1024 * 1024;
