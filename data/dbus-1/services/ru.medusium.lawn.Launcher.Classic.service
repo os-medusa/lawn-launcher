@@ -1,0 +1,3 @@
+[D-BUS Service]
+Name=ru.medusium.lawn.Launcher.Classic
+Exec=/usr/bin/lawn-launcher-classic --provider

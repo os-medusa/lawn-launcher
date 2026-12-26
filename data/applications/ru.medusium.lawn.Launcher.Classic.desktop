@@ -1,0 +1,15 @@
+[Desktop Entry]
+Type=Application
+Name=Lawn Launcher Classic
+Name[ru]=Lawn Launcher (классический)
+Comment=Windowed application launcher
+Exec=lawn-launcher-classic --show
+Icon=ru.medusium.lawn.Launcher
+Terminal=false
+NoDisplay=true
+DBusActivatable=false
+Categories=Utility;
+X-Lawn-Launcher-Provider=true
+X-Lawn-Launcher-Service=ru.medusium.lawn.Launcher.Classic
+X-Lawn-Launcher-Interface=ru.medusium.lawn.Launcher1
+X-Lawn-Launcher-ObjectPath=/ru/medusium/lawn/Launcher

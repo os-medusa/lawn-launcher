@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<node name="/ru/medusium/lawn/Launcher">
+  <interface name="ru.medusium.lawn.Launcher1">
+    <method name="Show"/>
+    <method name="Hide"/>
+    <method name="Toggle"/>
+  </interface>
+</node>

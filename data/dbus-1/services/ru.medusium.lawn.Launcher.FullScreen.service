@@ -1,0 +1,3 @@
+[D-BUS Service]
+Name=ru.medusium.lawn.Launcher.FullScreen
+Exec=/usr/bin/lawn-launcher-fullscreen --provider

@@ -1,0 +1,15 @@
+[Desktop Entry]
+Type=Application
+Name=Lawn Launcher FullScreen
+Name[ru]=Lawn Launcher (полноэкранный)
+Comment=Full-screen application grid
+Exec=lawn-launcher-fullscreen --show
+Icon=ru.medusium.lawn.Launcher
+Terminal=false
+NoDisplay=true
+DBusActivatable=false
+Categories=Utility;
+X-Lawn-Launcher-Provider=true
+X-Lawn-Launcher-Service=ru.medusium.lawn.Launcher.FullScreen
+X-Lawn-Launcher-Interface=ru.medusium.lawn.Launcher1
+X-Lawn-Launcher-ObjectPath=/ru/medusium/lawn/Launcher
