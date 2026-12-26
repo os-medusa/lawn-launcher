@@ -14,7 +14,8 @@ responsive full-output grid, not just a maximized Classic sidebar. Both use
 the authoritative Lawn Toolkit installed application catalog, Unicode search,
 shared ordered layout/folders/new badges, and distinct provider preferences.
 Both have source-timed root/folder pages, modal folder animation and transactional
-local reorder/merge with cancellation, tested using real headless widget input.
+local reorder/merge with cancellation, source dot paging/alpha and visible-cell
+springs/3×3 folder pulses, tested using real headless widget input.
 Classic exposes Favorites and populated categories; Favorites are independent
 of Dock pins. Source references and limitations are in
 [parity.md](docs/parity.md); the proposed privileged integration and real native acceptance are in [native-integration.md](docs/native-integration.md). **Initial standalone implementation, not yet a

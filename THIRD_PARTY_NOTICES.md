@@ -15,6 +15,11 @@ dependency-preparation adaptations retain the MIT license of Lawn Dock
   fullscreen blob 24e2198f6911a6c67136c57f517748fdd9a66305).
   Drag timing comes from the same original LaunchpadView and the Lawn Rust
   `launchpad_drag.rs` blob a8eb48c4906eeb13df24336736872b4a018b1716.
+  Dot geometry, opacity and alpha port from windowed
+  `launchpad_page_indicator.cpp` blob 08290e4235d85370121ff871fe8803685985bc87.
+  Preview geometry, text badge and merge pulses use the original
+  `launchpad_cell.cpp`, and the visible-cell damped spring uses the Lawn
+  `launchpad_tween.rs` blob c1f896b8f3aa57ceb742ecd7aefa259d76d6d00e.
 - Current Rust port: os-medusa/lawn-compositor
   86927660c7290623300d660774ddb15ef24648cd,
   `src/shell/launchpad/launchpad_model.rs`, `launchpad_metrics.rs`,

@@ -959,3 +959,314 @@ fn actual_folder_name_escape_discards_and_outside_press_commits() {
     );
     assert!(w.read(|v, _| v.folder.is_none() && v.closing_folder.is_some()));
 }
+fn point_for_box(r: BoxF) -> Point<Pixels> {
+    let (x, y) = r.center();
+    point(px(x as f32), px(y as f32))
+}
+#[test]
+fn actual_root_indicator_picks_on_press_and_moves_while_owned_alpha_tracks_source() {
+    let (mut app, mut w) = fixture(Variant::Classic, 800, 500, true, Some(60));
+    let g = w.read(|v, _| v.painted_root_indicator.unwrap());
+    assert_eq!(g.count, 3);
+    assert_eq!(w.read(|v, _| v.root_indicator.alpha(0)), 1.);
+    let p1 = point_for_box(g.dot_rect(1));
+    let p2 = point_for_box(g.dot_rect(2));
+    w.simulate_mouse_move(p1);
+    w.draw();
+    w.simulate_mouse_down(p1, MouseButton::Left);
+    w.draw();
+    assert!(w.read(|v, _| v.nav.page == 1 && v.indicator_owner == Some(IndicatorOwner::Root)));
+    advance_frame(&mut app, &mut w, Duration::from_millis(80));
+    assert_eq!(w.read(|v, _| v.root_indicator.alpha(0)), 0.75);
+    assert_eq!(w.read(|v, _| v.root_indicator.alpha(1)), 0.75);
+    // Source pointerMove's pick tests x only after the actual press, so
+    // selection still follows the indicator while dragging above its row.
+    drag_move(&mut w, point(p2.x, px(180.)));
+    assert_eq!(w.read(|v, _| v.nav.page), 2);
+    w.simulate_mouse_up(point(p2.x, px(180.)), MouseButton::Left);
+    w.draw();
+    assert!(w.read(|v, _| v.indicator_owner.is_none() && v.session.borrow().status.is_none()));
+    advance_frame(&mut app, &mut w, Duration::from_millis(300));
+    assert_eq!(w.read(|v, _| v.root_indicator.alpha(2)), 1.);
+    assert_eq!(deliver_frame(&mut app, &w), 0);
+}
+#[test]
+fn actual_root_indicator_has_all_source_pages_and_preserves_true_opacity_fade() {
+    let (mut app, mut w) = fixture(Variant::Classic, 800, 500, true, Some(1));
+    assert_eq!(w.read(|v, _| v.root_indicator.opacity()), 0.);
+    w.update(|v, w, cx| {
+        let apps = (0..260)
+            .map(|n| CatalogApp {
+                id: format!("app{n:02}"),
+                name: format!("Application {n:02}"),
+                categories: vec!["Utility".into()],
+                ..Default::default()
+            })
+            .collect();
+        v.session.borrow_mut().model.reconcile(apps);
+        v.reconcile_after_model_change(w, cx);
+    });
+    w.draw();
+    let g = w.read(|v, _| v.painted_root_indicator.unwrap());
+    assert_eq!(g.count, 11);
+    advance_frame(&mut app, &mut w, Duration::from_millis(100));
+    assert_eq!(w.read(|v, _| v.root_indicator.opacity()), 0.875);
+    advance_frame(&mut app, &mut w, Duration::from_millis(100));
+    assert_eq!(w.read(|v, _| v.root_indicator.opacity()), 1.);
+    assert_eq!(deliver_frame(&mut app, &w), 0);
+    let p = point_for_box(g.dot_rect(10));
+    click(&mut w, f32::from(p.x), f32::from(p.y), MouseButton::Left);
+    assert_eq!(w.read(|v, _| v.nav.page), 10);
+}
+#[test]
+fn actual_folder_indicator_drag_owns_release_and_alpha() {
+    let (mut app, mut w) = fixture(Variant::Classic, 800, 500, true, Some(35));
+    w.update(|v, _, cx| {
+        let mut s = v.session.borrow_mut();
+        let id = s.model.merge_named("app01", "app00", "Group").unwrap();
+        for i in 2..25 {
+            assert!(s.model.move_to_folder(&format!("app{i:02}"), &id));
+        }
+        cx.notify();
+    });
+    w.draw();
+    let id = ids(&w)[0].clone();
+    let icon = painted_icon(&w, &id);
+    click(
+        &mut w,
+        f32::from(icon.x),
+        f32::from(icon.y),
+        MouseButton::Left,
+    );
+    advance_frame(&mut app, &mut w, folder::OPEN_DURATION);
+    let g = w.read(|v, _| v.painted_folder_indicator.unwrap());
+    assert_eq!(g.count, 3);
+    let p1 = point_for_box(g.dot_rect(1));
+    let p2 = point_for_box(g.dot_rect(2));
+    w.simulate_mouse_move(p1);
+    w.draw();
+    w.simulate_mouse_down(p1, MouseButton::Left);
+    w.draw();
+    assert!(
+        w.read(|v, _| v.folder_page == 1
+            && v.indicator_owner == Some(IndicatorOwner::Folder(id.clone())))
+    );
+    advance_frame(&mut app, &mut w, Duration::from_millis(80));
+    assert_eq!(w.read(|v, _| v.folder_indicator.alpha(1)), 0.75);
+    let release = point(p2.x, px(5.));
+    drag_move(&mut w, release);
+    assert_eq!(w.read(|v, _| v.folder_page), 2);
+    w.simulate_mouse_up(release, MouseButton::Left);
+    w.draw();
+    assert!(w.read(|v, _| v.folder.as_deref() == Some(&id)
+        && v.indicator_owner.is_none()
+        && v.session.borrow().status.is_none()));
+    advance_frame(&mut app, &mut w, Duration::from_millis(300));
+    assert_eq!(w.read(|v, _| v.folder_indicator.alpha(2)), 1.);
+    assert_eq!(deliver_frame(&mut app, &w), 0);
+}
+#[test]
+fn actual_created_folder_preview_pulse_has_source_frames_and_stops() {
+    let (mut app, mut w) = fixture(Variant::Classic, 800, 500, true, None);
+    let from = painted_icon(&w, "beta");
+    let target = painted_icon(&w, "alpha");
+    begin_drag(&mut w, from, target);
+    w.simulate_mouse_up(target, MouseButton::Left);
+    w.draw();
+    let id = w.read(|v, _| {
+        v.session
+            .borrow()
+            .model
+            .ordered_rows()
+            .into_iter()
+            .find(|r| {
+                r.children.iter().map(|c| c.id.as_str()).collect::<Vec<_>>() == ["alpha", "beta"]
+            })
+            .unwrap()
+            .id
+    });
+    assert!((w.read(|v, _| v.painted_previews[&id].scale) - 0.6).abs() < 1e-9);
+    advance_frame(&mut app, &mut w, cell_motion::CREATED_DURATION / 2);
+    assert!(w.read(|v, _| v.painted_previews[&id].scale > 1.));
+    advance_frame(&mut app, &mut w, cell_motion::CREATED_DURATION / 2);
+    assert!(w.read(|v, _| !v.painted_previews.contains_key(&id) && v.folder_pulses.is_empty()));
+    assert_eq!(deliver_frame(&mut app, &w), 0);
+}
+#[test]
+fn actual_add_to_existing_folder_pulses_only_new_thumbnail() {
+    let (mut app, mut w) = fixture(Variant::Classic, 800, 500, true, None);
+    let from = painted_icon(&w, "alpha");
+    let target = painted_icon(&w, "folder:1");
+    begin_drag(&mut w, from, target);
+    w.simulate_mouse_up(target, MouseButton::Left);
+    w.draw();
+    let id = "folder:1";
+    assert_eq!(w.read(|v, _| v.painted_previews[id].added), Some((2, 0.)));
+    advance_frame(&mut app, &mut w, cell_motion::ADDED_DURATION / 2);
+    let mid = w.read(|v, _| v.painted_previews[id]);
+    assert_eq!(mid.added, Some((2, 0.5)));
+    assert!((mid.scale - 1.12).abs() < 1e-9);
+    advance_frame(&mut app, &mut w, cell_motion::ADDED_DURATION / 2);
+    assert!(w.read(|v, _| v.folder_pulses.is_empty()));
+    assert_eq!(deliver_frame(&mut app, &w), 0);
+}
+#[test]
+fn actual_reordered_cells_spring_from_painted_slots_and_click_tracks_moving_identity() {
+    let (mut app, mut w) = fixture(Variant::Classic, 800, 500, true, Some(35));
+    let old = w.read(|v, _| {
+        v.painted_cells
+            .iter()
+            .find(|c| c.id == "app01")
+            .unwrap()
+            .slot
+    });
+    let m = Metrics::classic(800, 500);
+    let r = m.cell_rect(2);
+    let target = point(px((r.x + r.w / 2) as f32), px((r.bottom() - 2) as f32));
+    let from = painted_icon(&w, "app00");
+    begin_drag(&mut w, from, target);
+    app.advance_clock(Duration::from_millis(450));
+    w.draw();
+    assert_eq!(&ids(&w)[..3], ["app01", "app02", "app00"]);
+    let (start, base) = w.read(|v, _| {
+        let c = v.painted_cells.iter().find(|c| c.id == "app01").unwrap();
+        (c.slot, c.base_slot)
+    });
+    assert!(
+        (start.x - old.x).abs() < 0.01 && base.x < start.x,
+        "first rendered spring frame retains prior painted position"
+    );
+    assert!(w.read(|v, _| !v.cell_springs.is_empty()));
+    w.simulate_mouse_up(target, MouseButton::Left);
+    w.draw();
+    assert!(w.read(|v, _| v.drag.is_none()));
+    advance_frame(&mut app, &mut w, Duration::from_millis(100));
+    let moved = w.read(|v, _| {
+        v.painted_cells
+            .iter()
+            .find(|c| c.id == "app01")
+            .unwrap()
+            .slot
+    });
+    assert!(base.x < moved.x && moved.x < start.x);
+    let p = painted_icon(&w, "app01");
+    click(&mut w, f32::from(p.x), f32::from(p.y), MouseButton::Left);
+    assert!(w.read(|v, _| {
+        v.session
+            .borrow()
+            .status
+            .as_ref()
+            .unwrap()
+            .contains("Application 01")
+    }));
+    advance_frame(&mut app, &mut w, Duration::from_millis(500));
+    let settled = w.read(|v, _| {
+        v.painted_cells
+            .iter()
+            .find(|c| c.id == "app01")
+            .unwrap()
+            .slot
+    });
+    assert_eq!(settled, base);
+    assert!(w.read(|v, _| v.cell_springs.is_empty()));
+    assert_eq!(deliver_frame(&mut app, &w), 0);
+}
+#[test]
+fn actual_folder_reorder_springs_and_cancel_does_not_leave_ghost_positions() {
+    let (mut app, mut w) = fixture(Variant::Classic, 800, 500, true, Some(15));
+    w.update(|v, _, cx| {
+        let mut s = v.session.borrow_mut();
+        let id = s.model.merge_named("app01", "app00", "Group").unwrap();
+        for i in 2..8 {
+            assert!(s.model.move_to_folder(&format!("app{i:02}"), &id));
+        }
+        cx.notify();
+    });
+    w.draw();
+    let id = ids(&w)[0].clone();
+    let icon = painted_icon(&w, &id);
+    click(
+        &mut w,
+        f32::from(icon.x),
+        f32::from(icon.y),
+        MouseButton::Left,
+    );
+    advance_frame(&mut app, &mut w, folder::OPEN_DURATION);
+    let initial = w.read(|v, _| v.session.borrow().model.layout().clone());
+    let old = w.read(|v, _| {
+        v.painted_cells
+            .iter()
+            .find(|c| c.id == "app01")
+            .unwrap()
+            .slot
+    });
+    let from = painted_icon(&w, "app00");
+    let target = painted_icon(&w, "app02");
+    begin_drag(&mut w, from, target);
+    app.advance_clock(Duration::from_millis(450));
+    w.draw();
+    assert!(w.read(|v, _| !v.cell_springs.is_empty()));
+    let c = w.read(|v, _| {
+        let c = v.painted_cells.iter().find(|c| c.id == "app01").unwrap();
+        (c.slot, c.base_slot)
+    });
+    assert_eq!(c.0, old);
+    assert_ne!(c.0, c.1);
+    w.simulate_keystroke("escape");
+    w.draw();
+    assert_eq!(
+        w.read(|v, _| v.session.borrow().model.layout().clone()),
+        initial
+    );
+    assert!(w.read(|v, _| v.cell_springs.is_empty()
+        && v.pending_cell_moves.is_empty()
+        && v.drag.is_none()));
+    let c = w.read(|v, _| {
+        let c = v.painted_cells.iter().find(|c| c.id == "app01").unwrap();
+        (c.slot, c.base_slot)
+    });
+    assert_eq!(c.0, c.1);
+}
+#[test]
+fn actual_new_mark_uses_native_first_line_and_fullscreen_wraps_two_lines() {
+    let (_app, mut w) = fixture(Variant::FullScreen, 1200, 720, true, Some(1));
+    w.update(|v, w, cx| {
+        v.session.borrow_mut().model.reconcile(vec![
+            CatalogApp {
+                id: "app00".into(),
+                name: "Application 00".into(),
+                categories: vec!["Utility".into()],
+                ..Default::default()
+            },
+            CatalogApp {
+                id: "new-label".into(),
+                name: "A sufficiently long application title that should span two painted rows"
+                    .into(),
+                categories: vec!["Utility".into()],
+                ..Default::default()
+            },
+        ]);
+        v.reconcile_after_model_change(w, cx);
+    });
+    w.draw();
+    let (marker, line, label_width, line_count) =
+        w.read(|v, _| v.painted_marks.borrow()["new-label"]);
+    assert_eq!(line_count, 2);
+    assert!(line.w > 0. && line.w <= label_width + 1.);
+    let m = Metrics::fullscreen(1200, 720, Margins::default());
+    assert_eq!(label_width, (m.selection_width - m.cell_spacing) as f64);
+    assert_eq!(
+        marker,
+        cell_motion::mark_rect(
+            m.selection_width as f64,
+            label_width,
+            (m.cell_padding_v.max(0) + m.icon_size + m.cell_spacing) as f64,
+            line.w,
+            line.y,
+            line.h,
+            m.icon_size as f64,
+            m.cell_spacing as f64
+        )
+    );
+    assert!(w.read(|v, _| !v.painted_marks.borrow().contains_key("app00")));
+}

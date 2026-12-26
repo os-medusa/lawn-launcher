@@ -5,9 +5,11 @@
 use crate::{
     Mode, Variant,
     catalog::{self, Catalog, Update},
+    cell_motion::{self, FolderPulse, MergeAnimation, PreviewFrame, SlotSpring},
     config::{Paths, Snapshot, ThemePreference},
     drag::{DragTiming, DropTarget, TimedAction},
     folder::{self, BoxF, FolderGeometry, FolderMotion},
+    indicator::{Indicator, IndicatorGeometry},
     metrics::{Direction, Margins, Metrics, Rect, pages_for},
     model::{ALL, FAVORITES, Layout, Model, Row},
     motion::{PageMotion, SwipeEnd, SwipeSource},
@@ -28,6 +30,7 @@ use lawn_toolkit::{
     ui::{
         color_id::ColorId,
         color_mixer::ColorRecipe,
+        geometry::Color,
         icon::{Icon, theme_icon_resolution},
         icon_loader,
         label::{Label, TextAlignment},
@@ -39,6 +42,7 @@ use lawn_toolkit::{
 };
 use std::{
     cell::RefCell,
+    collections::BTreeMap,
     rc::Rc,
     sync::Once,
     time::{Duration, Instant},
@@ -559,8 +563,14 @@ struct DragBadge {
 struct PaintedCell {
     id: String,
     slot: BoxF,
+    base_slot: BoxF,
     icon: BoxF,
     folder: Option<String>,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum IndicatorOwner {
+    Root,
+    Folder(String),
 }
 struct LiveDrag {
     id: String,
@@ -593,6 +603,18 @@ struct Launcher {
     painted_cells: Vec<PaintedCell>,
     painted_folder_panel: Option<BoxF>,
     folder_motion: FolderMotion,
+    root_indicator: Indicator,
+    folder_indicator: Indicator,
+    indicator_owner: Option<IndicatorOwner>,
+    painted_root_indicator: Option<IndicatorGeometry>,
+    painted_folder_indicator: Option<IndicatorGeometry>,
+    folder_pulses: BTreeMap<String, FolderPulse>,
+    painted_previews: BTreeMap<String, PreviewFrame>,
+    #[cfg(feature = "interaction-tests")]
+    painted_marks: Rc<RefCell<BTreeMap<String, (BoxF, BoxF, f64, usize)>>>,
+    // Keyed by root/folder identity and app ID, never a shifting index.
+    cell_springs: BTreeMap<(Option<String>, String), SlotSpring>,
+    pending_cell_moves: BTreeMap<(Option<String>, String), (BoxF, BoxF)>,
     folder_pages: PageMotion,
     closing_folder: Option<String>,
     drag: Option<LiveDrag>,
@@ -702,6 +724,17 @@ impl Launcher {
             painted_cells: Vec::new(),
             painted_folder_panel: None,
             folder_motion: FolderMotion::default(),
+            root_indicator: Indicator::default(),
+            folder_indicator: Indicator::default(),
+            indicator_owner: None,
+            painted_root_indicator: None,
+            painted_folder_indicator: None,
+            folder_pulses: BTreeMap::new(),
+            painted_previews: BTreeMap::new(),
+            #[cfg(feature = "interaction-tests")]
+            painted_marks: Rc::new(RefCell::new(BTreeMap::new())),
+            cell_springs: BTreeMap::new(),
+            pending_cell_moves: BTreeMap::new(),
             folder_pages: PageMotion::new(0., 0),
             closing_folder: None,
             drag: None,
@@ -770,7 +803,11 @@ impl Launcher {
         // One frame callback only while a slide is active, none when idle.
         if (self.motion.animating()
             || self.folder_motion.animating()
-            || self.folder_pages.animating())
+            || self.folder_pages.animating()
+            || self.root_indicator.animating()
+            || self.folder_indicator.animating()
+            || !self.folder_pulses.is_empty()
+            || !self.cell_springs.is_empty())
             && !self.frame_pending
         {
             self.frame_pending = true;
@@ -791,7 +828,8 @@ impl Launcher {
             .any(|&(left, top, right, bottom)| x >= left && x < right && y >= top && y < bottom)
     }
     fn background_hit(&mut self, point: Point<Pixels>, w: &Window, now: Instant) -> bool {
-        if self.folder.is_some()
+        if self.indicator_owner.is_some()
+            || self.folder.is_some()
             || self.closing_folder.is_some()
             || self.drag.is_some()
             || self.menu.is_some()
@@ -970,6 +1008,10 @@ impl Launcher {
         self.folder = Some(id.to_owned());
         self.closing_folder = None;
         self.folder_motion.open(from, now);
+        self.folder_indicator.reset();
+        self.indicator_owner = None;
+        self.cell_springs.clear();
+        self.pending_cell_moves.clear();
         self.folder_pages = PageMotion::new(0., 0);
         self.folder_page = 0;
         self.folder_selected = None;
@@ -979,6 +1021,10 @@ impl Launcher {
         self.folder = None;
         self.closing_folder = None;
         self.folder_motion.reset();
+        self.folder_indicator.reset();
+        self.indicator_owner = None;
+        self.cell_springs.clear();
+        self.pending_cell_moves.clear();
         self.folder_pages = PageMotion::new(0., 0);
         self.folder_identity.clear();
         self.folder_selected = None;
@@ -988,6 +1034,7 @@ impl Launcher {
     fn dismiss_folder(&mut self, now: Instant) {
         if let Some(id) = self.folder.take() {
             self.closing_folder = Some(id);
+            self.indicator_owner = None;
             self.folder_motion.dismiss(now);
             self.folder_pages.finish(now);
             self.folder_identity.clear();
@@ -1002,6 +1049,124 @@ impl Launcher {
         if !self.folder_pages.swiping() && self.folder_pages.page() != Some(self.folder_page) {
             self.folder_pages.jump_to_page(self.folder_page, now);
         }
+    }
+    fn indicator_press(
+        &mut self,
+        owner: IndicatorOwner,
+        p: Point<Pixels>,
+        w: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.indicator_owner.is_some()
+            || self.drag.is_some()
+            || self.motion.pressed()
+            || self.folder_pages.pressed()
+            || self.menu.is_some()
+            || self.closing_folder.is_some()
+        {
+            return;
+        }
+        let g = match &owner {
+            IndicatorOwner::Root if self.folder.is_none() => self.painted_root_indicator,
+            IndicatorOwner::Folder(id) if self.folder.as_deref() == Some(id) => {
+                self.painted_folder_indicator
+            }
+            _ => None,
+        };
+        let Some(g) = g.filter(|g| g.count > 1) else {
+            return;
+        };
+        let (x, y) = (f32::from(p.x) as f64, f32::from(p.y) as f64);
+        if !g.bounds.contains(x, y) {
+            return;
+        }
+        self.indicator_owner = Some(owner);
+        self.indicator_pick(p, w, cx);
+        cx.stop_propagation();
+        cx.notify();
+    }
+    fn indicator_pick(&mut self, p: Point<Pixels>, w: &Window, cx: &mut Context<Self>) {
+        let Some(owner) = self.indicator_owner.as_ref() else {
+            return;
+        };
+        if self.painted_extent != (self.metrics(w).width, self.metrics(w).height) {
+            self.indicator_owner = None;
+            return;
+        }
+        let g = match owner {
+            IndicatorOwner::Root if self.folder.is_none() => self.painted_root_indicator,
+            IndicatorOwner::Folder(id) if self.folder.as_deref() == Some(id) => {
+                self.painted_folder_indicator
+            }
+            _ => None,
+        };
+        let Some(g) = g.filter(|g| g.count > 1) else {
+            self.indicator_owner = None;
+            return;
+        };
+        let Some(page) = g.pick(f32::from(p.x) as f64) else {
+            return;
+        };
+        match owner {
+            IndicatorOwner::Root => {
+                if page != self.nav.page {
+                    self.turn_page(page, w, cx)
+                }
+            }
+            IndicatorOwner::Folder(_) => {
+                if page != self.folder_page {
+                    self.folder_turn(page, w, cx)
+                }
+            }
+        }
+    }
+    fn indicator_element(
+        &self,
+        g: IndicatorGeometry,
+        state: &Indicator,
+        owner: IndicatorOwner,
+        w: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let kind = self.session.borrow().kind;
+        let folder = matches!(owner, IndicatorOwner::Folder(_));
+        let ink = if kind == Variant::Classic && !folder {
+            Rgba::from(Theme::current(cx).text)
+        } else {
+            gpui::rgb(0xffffff)
+        };
+        let mut el = place_box(div(), g.bounds)
+            .id(if folder {
+                "folder-indicator"
+            } else {
+                "root-indicator"
+            })
+            .opacity(state.opacity() as f32);
+        if g.count > 1 {
+            el = el.occlude().cursor_pointer().on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |v, e: &gpui::MouseDownEvent, w, cx| {
+                    v.indicator_press(owner.clone(), e.position, w, cx)
+                }),
+            );
+        }
+        let viewport = f32::from(w.viewport_size().width) as f64;
+        for i in g.visible(0., viewport) {
+            let r = g.dot_rect(i);
+            let local = BoxF::new(r.x - g.bounds.x, r.y - g.bounds.y, r.w, r.h);
+            el = el.child(
+                place_box(div(), local)
+                    .id((if folder { "folder-page" } else { "page" }, i))
+                    .role(Role::Button)
+                    .aria_label(format!("{} {}", tr("Page"), i + 1))
+                    .rounded(px(g.dot as f32 / 2.))
+                    .bg(Rgba {
+                        a: state.alpha(i) as f32,
+                        ..ink
+                    }),
+            );
+        }
+        el.into_any_element()
     }
     fn folder_turn(&mut self, page: usize, w: &Window, cx: &mut Context<Self>) {
         let Some(id) = self.folder.clone() else {
@@ -1308,7 +1473,8 @@ impl Launcher {
         self.reconcile_after_model_change(w, cx);
     }
     fn open_menu(&mut self, target: MenuTarget, position: Point<Pixels>, cx: &mut Context<Self>) {
-        if self.motion.pressed()
+        if self.indicator_owner.is_some()
+            || self.motion.pressed()
             || self.folder_pages.pressed()
             || self.closing_folder.is_some()
             || self.drag.is_some()
@@ -1337,11 +1503,14 @@ impl Launcher {
             cx.stop_propagation();
             return;
         }
-        if (self.motion.pressed() || self.folder_pages.pressed()) && key != "escape" {
+        if (self.indicator_owner.is_some() || self.motion.pressed() || self.folder_pages.pressed())
+            && key != "escape"
+        {
             cx.stop_propagation();
             return;
         }
         if key == "escape" {
+            self.indicator_owner = None;
             if self.menu.take().is_some() {
             } else if self.rename.take().is_some() {
                 self.rename_sub = None;
@@ -1484,7 +1653,8 @@ impl Launcher {
         }
     }
     fn wheel(&mut self, e: &gpui::ScrollEvent, w: &Window, cx: &mut Context<Self>) {
-        if self.motion.pressed()
+        if self.indicator_owner.is_some()
+            || self.motion.pressed()
             || self.folder_pages.pressed()
             || self.closing_folder.is_some()
             || self.drag.is_some()
@@ -1578,6 +1748,10 @@ impl Launcher {
         }
         self.drag_task = None;
         self.session.borrow_mut().finish_drag(self.generation, keep);
+        if !keep {
+            self.cell_springs.clear();
+            self.pending_cell_moves.clear();
+        }
         self.menu = None;
         cx.notify();
     }
@@ -1714,6 +1888,7 @@ impl Launcher {
         }
     }
     fn leave_drag_target(&mut self, w: &Window, cx: &mut Context<Self>) {
+        self.indicator_owner = None;
         // The platform can send MouseExited without a final move. Do not
         // let a stationary edge/hover timer mutate the model after leaving.
         if let Some(d) = self.drag.as_mut() {
@@ -1765,7 +1940,49 @@ impl Launcher {
             rows.get(to)
         }
         .map(|r| r.id.as_str());
-        s.model.reorder(id, before)
+        let changed = s.model.reorder(id, before);
+        drop(s);
+        if changed {
+            self.pending_cell_moves = self
+                .painted_cells
+                .iter()
+                .map(|c| ((c.folder.clone(), c.id.clone()), (c.slot, c.base_slot)))
+                .collect();
+        }
+        changed
+    }
+    fn cell_offset(
+        &mut self,
+        id: &str,
+        parent: Option<&str>,
+        base: BoxF,
+        now: Instant,
+    ) -> (f64, f64) {
+        let key = (parent.map(str::to_owned), id.to_owned());
+        if let Some((old, old_base)) = self.pending_cell_moves.remove(&key) {
+            // Incompatible zoom/resize does not animate a stale physical slot.
+            if (old.w - base.w).abs() < 0.01
+                && (old.h - base.h).abs() < 0.01
+                && (old_base.x != base.x || old_base.y != base.y)
+            {
+                let dx = old.x - base.x;
+                let dy = old.y - base.y;
+                if let Some(spring) = self.cell_springs.get_mut(&key) {
+                    spring.retarget(dx, dy, now);
+                } else if dx != 0. || dy != 0. {
+                    self.cell_springs
+                        .insert(key.clone(), SlotSpring::new(dx, dy, now));
+                }
+            }
+        }
+        if let Some(spring) = self.cell_springs.get_mut(&key) {
+            let pos = spring.sample(now);
+            if spring.running() {
+                return pos;
+            }
+            self.cell_springs.remove(&key);
+        }
+        (0., 0.)
     }
     fn drag_timeout(&mut self, serial: u64, w: &mut Window, cx: &mut Context<Self>) {
         let Some(d) = self.drag.as_ref().filter(|d| d.serial == serial) else {
@@ -1826,9 +2043,33 @@ impl Launcher {
         let keep = target != DropTarget::Outside;
         let changed = match target {
             DropTarget::Merge(target) => {
-                let mut s = self.session.borrow_mut();
-                let label = s.model.new_folder_name(&tr("New Folder"));
-                s.model.merge_named(&id, &target, &label).is_some()
+                let merged = {
+                    let mut s = self.session.borrow_mut();
+                    let created = s.model.row(&target).is_some_and(|r| !r.is_folder());
+                    let label = s.model.new_folder_name(&tr("New Folder"));
+                    s.model
+                        .merge_named(&id, &target, &label)
+                        .and_then(|folder| {
+                            let count = s.model.row(&folder)?.children.len();
+                            Some((
+                                folder,
+                                if created {
+                                    MergeAnimation::Created
+                                } else {
+                                    MergeAnimation::Added(count.saturating_sub(1))
+                                },
+                            ))
+                        })
+                };
+                if let Some((folder, kind)) = merged {
+                    self.folder_pulses.insert(
+                        folder,
+                        FolderPulse::new(kind, cx.background_executor().now()),
+                    );
+                    true
+                } else {
+                    false
+                }
             }
             DropTarget::Reorder(target) => {
                 // Original drop applies a pending hover only. A completed
@@ -2095,17 +2336,46 @@ impl Launcher {
     ) -> AnyElement {
         let theme = Theme::current(cx).clone();
         let icon = if row.is_folder() {
-            let sub = (m.icon_size / 3).max(1);
+            let frame = self
+                .painted_previews
+                .get(&row.id)
+                .copied()
+                .unwrap_or(PreviewFrame {
+                    scale: 1.,
+                    added: None,
+                    finished: true,
+                });
+            let size = m.icon_size as f64 * frame.scale;
+            let offset = (m.icon_size as f64 - size) / 2.;
+            let mut plate = place_box(div(), BoxF::new(offset, offset, size, size))
+                .rounded(px((size * 0.22 + 0.5).floor() as f32))
+                .bg(gpui::rgba(0xffffff38));
+            for (i, child) in row
+                .children
+                .iter()
+                .take(cell_motion::PREVIEW_LIMIT)
+                .enumerate()
+            {
+                if let Some(base) = cell_motion::preview_slot(m.icon_size as f64, i) {
+                    let r = BoxF::new(
+                        base.x * frame.scale,
+                        base.y * frame.scale,
+                        base.w * frame.scale,
+                        base.h * frame.scale,
+                    );
+                    let alpha = frame.added.filter(|(n, _)| *n == i).map_or(1., |(_, t)| t) as f32;
+                    plate = plate.child(place_box(div(), r).opacity(alpha).child(app_icon(
+                        child,
+                        (r.w as i32).max(1),
+                        w,
+                        cx,
+                    )));
+                }
+            }
             div()
+                .relative()
                 .size(px(m.icon_size as f32))
-                .rounded(px((m.icon_size / 5).max(4) as f32))
-                .bg(Rgba::from(theme.text.with_alpha(0.12)))
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .justify_center()
-                .gap(px(2.))
-                .children(row.children.iter().take(4).map(|a| app_icon(a, sub, w, cx)))
+                .child(plate)
                 .into_any_element()
         } else {
             app_icon(row, m.icon_size, w, cx)
@@ -2114,12 +2384,31 @@ impl Launcher {
         text.set_font_size(m.label_pixel_size as f64);
         text.set_fixed_line_height(m.label_line_height as f64);
         text.set_wrap(true);
-        text.set_maximum_line_count(if self.session.borrow().kind == Variant::Classic {
-            2
-        } else {
-            1
-        });
+        let label_width = (m.selection_width - m.cell_spacing).max(1) as f64;
+        let label_height = (m.label_line_height * 2).max(1) as f64;
+        let label_y = (m.cell_padding_v.max(0) + m.icon_size + m.cell_spacing) as f64;
+        let line = (text.ascent(w, cx) + text.descent(w, cx)).max(1.);
+        text.set_maximum_line_count(((label_height / line).floor() as usize).clamp(1, 2));
         text.set_text_alignment(TextAlignment::Center);
+        let bg = theme.second_background;
+        let ink = if cell_motion::white_ink(bg.r, bg.g, bg.b) {
+            Color::rgb(0xffffff)
+        } else {
+            Color::rgb(0)
+        };
+        text.set_color(Some(ink.into()));
+        let selection_y = (m.cell_padding_v - m.selection_padding).max(0) as f64;
+        let selection_h = (rect.h as f64 - selection_y)
+            .min(
+                label_y
+                    + text.height_for_width(label_width, w, cx)
+                    + (m.icon_size as f64 * 0.14 + 0.5).floor()
+                    - selection_y,
+            )
+            .max(0.);
+        // Label::clone intentionally gets a new layout cache; share this
+        // exact rendered Label across its element and the mark canvas instead.
+        let marker_text = Rc::new(text);
         let id = row.id.clone();
         let menu_id = id.clone();
         let drag = DragItem {
@@ -2127,12 +2416,6 @@ impl Launcher {
             label: row.name.clone(),
             generation: self.generation,
         };
-        let label_height = m.label_line_height
-            * if self.session.borrow().kind == Variant::Classic {
-                2
-            } else {
-                1
-            };
         let mut tile = div()
             .absolute()
             .left(px(
@@ -2147,32 +2430,51 @@ impl Launcher {
             .aria_selected(selected)
             .rounded(px((m.icon_size / 5).max(4) as f32))
             .cursor_pointer()
-            .hover(move |s| s.bg(Rgba::from(theme.text.with_alpha(0.10))))
             .flex()
             .flex_col()
             .items_center()
             .pt(px(m.cell_padding_v.max(0) as f32))
             .gap(px(m.cell_spacing as f32))
+            .when(selected, |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .left(px(0.))
+                        .top(px(selection_y as f32))
+                        .w(px(m.selection_width as f32))
+                        .h(px(selection_h as f32))
+                        .rounded(px((m.icon_size as f64 * 0.2 + 0.5).floor() as f32))
+                        .bg(Rgba::from(ink.with_alpha(0.2))),
+                )
+            })
             .child(
                 div()
                     .relative()
                     .size(px(m.icon_size as f32))
-                    .child(icon)
-                    .when(row.new_installed, |d| {
-                        d.child(
-                            div()
-                                .absolute()
-                                .top(px(1.))
-                                .right(px(1.))
-                                .size(px(9.))
-                                .rounded(px(4.5))
-                                .bg(Rgba::from(theme.highlight)),
-                        )
-                    }),
+                    .when(
+                        self.drag.as_ref().is_some_and(
+                            |d| matches!(d.timing.target(),DropTarget::Merge(id)if id==&row.id),
+                        ),
+                        |d| {
+                            let grow = (m.icon_size as f64 * 0.12 + 0.5).floor() as f32;
+                            let side = m.icon_size as f32 + 2. * grow;
+                            d.child(
+                                div()
+                                    .absolute()
+                                    .left(px(-grow))
+                                    .top(px(-grow))
+                                    .size(px(side))
+                                    .rounded(px((side * 0.22 + 0.5).floor()))
+                                    .bg(Rgba::from(ink.with_alpha(0.25))),
+                            )
+                        },
+                    )
+                    .child(icon),
             )
             .child(
-                text.element(w, cx)
-                    .w(px((m.selection_width - 4).max(1) as f32))
+                marker_text
+                    .element(w, cx)
+                    .w(px(label_width as f32))
                     .h(px(label_height as f32))
                     .overflow_hidden(),
             )
@@ -2184,14 +2486,68 @@ impl Launcher {
                     v.open_menu(MenuTarget::Item(menu_id.clone()), e.position, cx);
                 }),
             );
-        if selected {
-            tile = tile.bg(Rgba::from(theme.text.with_alpha(0.13)));
+        if row.new_installed
+            && !row.name.is_empty()
+            && self.drag.as_ref().is_none_or(|d| d.id != row.id)
+        {
+            let width = m.selection_width as f64;
+            let icon_size = m.icon_size as f64;
+            let spacing = m.cell_spacing as f64;
+            let highlight = Rgba::from(theme.highlight);
+            #[cfg(feature = "interaction-tests")]
+            let mark_log = self.painted_marks.clone();
+            #[cfg(feature = "interaction-tests")]
+            let mark_id = row.id.clone();
+            tile = tile.child(
+                gpui::canvas(
+                    |_, _, _| (),
+                    move |bounds, _, w, _| {
+                        // The native Toolkit Label has already completed prepaint.
+                        // Read its *painted* first row, not a guessed text width.
+                        if let Some(line) = marker_text.line_geometry(0) {
+                            let r = cell_motion::mark_rect(
+                                width,
+                                label_width,
+                                label_y,
+                                line.width,
+                                line.top,
+                                line.height,
+                                icon_size,
+                                spacing,
+                            );
+                            let origin =
+                                bounds.origin + gpui::point(px(r.x as f32), px(r.y as f32));
+                            w.paint_quad(gpui::quad(
+                                Bounds {
+                                    origin,
+                                    size: size(px(r.w as f32), px(r.h as f32)),
+                                },
+                                gpui::Corners::all(px(r.w as f32 / 2.)),
+                                highlight,
+                                gpui::Edges::all(px(0.)),
+                                gpui::transparent_black(),
+                                gpui::BorderStyle::default(),
+                            ));
+                            #[cfg(feature = "interaction-tests")]
+                            mark_log.borrow_mut().insert(
+                                mark_id,
+                                (
+                                    r,
+                                    BoxF::new(0., line.top, line.width, line.height),
+                                    label_width,
+                                    marker_text.line_count(),
+                                ),
+                            );
+                        }
+                    },
+                )
+                .absolute()
+                .size_full(),
+            );
         }
         if let Some(d) = self.drag.as_ref() {
             if d.id == row.id {
-                tile = tile.opacity(0.35);
-            } else if matches!(d.timing.target(),DropTarget::Merge(id) if id==&row.id) {
-                tile = tile.bg(Rgba::from(theme.highlight.with_alpha(0.24)));
+                tile = tile.opacity(0.);
             }
         }
         if !self.session.borrow().model.filtered() && self.closing_folder.is_none() {
@@ -2256,7 +2612,9 @@ impl Launcher {
         for visible in self.folder_pages.visible_pages(now) {
             let start = visible.page * g.capacity;
             for (i, child) in row.children.iter().skip(start).take(g.capacity).enumerate() {
-                let slot = g.cell(m, i, visible.x).scaled_in(g.panel, panelbox);
+                let base_slot = g.cell(m, i, visible.x).scaled_in(g.panel, panelbox);
+                let (dx, dy) = self.cell_offset(&child.id, Some(id), base_slot, now);
+                let slot = BoxF::new(base_slot.x + dx, base_slot.y + dy, base_slot.w, base_slot.h);
                 if slot.right() <= panelbox.x || slot.x >= panelbox.right() {
                     continue;
                 }
@@ -2269,6 +2627,7 @@ impl Launcher {
                 self.painted_cells.push(PaintedCell {
                     id: child.id.clone(),
                     slot,
+                    base_slot,
                     icon,
                     folder: Some(id.to_owned()),
                 });
@@ -2358,45 +2717,21 @@ impl Launcher {
                 .into_any_element()
         };
         overlay = overlay.child(title);
-        if g.pages > 1 {
-            let dot = m.indicator_dot_size.max(1) as f32;
-            let spacing = (dot * 1.4 + 0.5).floor();
-            let mut dots = place_box(div(), g.indicator)
-                .id("folder-indicator")
-                .occlude()
-                .flex()
-                .items_center()
-                .justify_center()
-                .gap(px(spacing))
-                .on_click(cx.listener(move |v, e: &gpui::ClickEvent, w, cx| {
-                    if v.drag.is_some() || v.folder_pages.pressed() {
-                        return;
-                    }
-                    let x = f32::from(e.position().x) as f64 - g.indicator.x;
-                    // Original picker includes half of the space on both sides of each dot.
-                    for p in 0..g.pages {
-                        let left = 6. + p as f64 * (dot + spacing) as f64;
-                        if x >= left - spacing as f64 / 2.
-                            && x < left + dot as f64 + spacing as f64 / 2.
-                        {
-                            v.folder_turn(p, w, cx);
-                            break;
-                        }
-                    }
-                    cx.stop_propagation();
-                }));
-            for p in 0..g.pages {
-                dots = dots.child(
-                    div()
-                        .id(("folder-page", p))
-                        .size(px(dot))
-                        .rounded(px(dot / 2.))
-                        .bg(Rgba::from(theme.text.with_alpha(
-                            if p == self.folder_page { 0.85 } else { 0.28 },
-                        ))),
-                );
-            }
-            overlay = overlay.child(dots);
+        self.folder_indicator
+            .set(g.pages, Some(self.folder_page), now, true);
+        let ig = IndicatorGeometry::at(g.indicator, m.indicator_dot_size.max(1) as f64, g.pages);
+        if g.pages > 1 && interactive {
+            self.painted_folder_indicator = Some(ig);
+        }
+        if g.pages > 1 || self.folder_indicator.opacity() > 0. || self.folder_indicator.animating()
+        {
+            overlay = overlay.child(self.indicator_element(
+                ig,
+                &self.folder_indicator,
+                IndicatorOwner::Folder(id.to_owned()),
+                w,
+                cx,
+            ));
         }
         if !interactive {
             // A closing overlay remains modal and cannot reactivate a tile or
@@ -2436,10 +2771,29 @@ impl Render for Launcher {
         let now = cx.background_executor().now();
         self.sync_motion(&m, rows.len(), now);
         self.nav.selected = self.selected.resolve(&rows, self.nav.page, capacity);
+        if self.painted_extent != (m.width, m.height) {
+            self.cell_springs.clear();
+            self.pending_cell_moves.clear();
+        }
         self.painted_extent = (m.width, m.height);
         self.painted_root_tiles.clear();
         self.painted_cells.clear();
         self.painted_folder_panel = None;
+        self.painted_root_indicator = None;
+        self.painted_folder_indicator = None;
+        self.painted_previews.clear();
+        #[cfg(feature = "interaction-tests")]
+        self.painted_marks.borrow_mut().clear();
+        // Keep only active pulse state and its actual sampled frame.
+        self.folder_pulses.retain(|id, pulse| {
+            let f = pulse.sample(now);
+            if !f.finished {
+                self.painted_previews.insert(id.clone(), f);
+                true
+            } else {
+                false
+            }
+        });
         self.folder_motion.sample(now);
         if self.closing_folder.is_some() && !self.folder_motion.animating() {
             self.clear_folder();
@@ -2493,6 +2847,33 @@ impl Render for Launcher {
             gpui::canvas(
                 |_, _, _| (),
                 move |_, _, w, _| {
+                    let move_weak = weak.clone();
+                    w.on_mouse_event(move |e: &gpui::MouseMoveEvent, phase, w, cx| {
+                        if phase == gpui::DispatchPhase::Capture {
+                            let _ = move_weak.update(cx, |v, cx| {
+                                if v.indicator_owner.is_some() {
+                                    if e.pressed_button == Some(MouseButton::Left) {
+                                        v.indicator_pick(e.position, w, cx)
+                                    } else {
+                                        v.indicator_owner = None
+                                    }
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                }
+                            });
+                        }
+                    });
+                    let up_weak = weak.clone();
+                    w.on_mouse_event(move |e: &gpui::MouseUpEvent, phase, _, cx| {
+                        if phase == gpui::DispatchPhase::Capture && e.button == MouseButton::Left {
+                            let _ = up_weak.update(cx, |v, cx| {
+                                if v.indicator_owner.take().is_some() {
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                }
+                            });
+                        }
+                    });
                     w.on_mouse_event(move |_: &gpui::MouseExitEvent, phase, w, cx| {
                         if phase == gpui::DispatchPhase::Capture {
                             let _ = weak.update(cx, |v, cx| v.leave_drag_target(w, cx));
@@ -2596,16 +2977,19 @@ impl Render for Launcher {
                     .enumerate()
                 {
                     let r = m.cell_rect(i);
-                    let left = (r.x as f64 + (r.w - m.selection_width) as f64 / 2.0 + page.x)
-                        .max(m.grid_area.x as f64);
-                    let right = (r.x as f64 + (r.w + m.selection_width) as f64 / 2.0 + page.x)
+                    let base_slot =
+                        BoxF::new(r.x as f64 + page.x, r.y as f64, r.w as f64, r.h as f64);
+                    let (dx, dy) = self.cell_offset(&row.id, None, base_slot, now);
+                    let slot =
+                        BoxF::new(base_slot.x + dx, base_slot.y + dy, base_slot.w, base_slot.h);
+                    let left =
+                        (slot.x + (r.w - m.selection_width) as f64 / 2.).max(m.grid_area.x as f64);
+                    let right = (slot.x + (r.w + m.selection_width) as f64 / 2.)
                         .min(m.grid_area.right() as f64);
-                    let top = (r.y as f64).max(m.grid_area.y as f64);
-                    let bottom = (r.bottom() as f64).min(m.grid_area.bottom() as f64);
+                    let top = slot.y.max(m.grid_area.y as f64);
+                    let bottom = slot.bottom().min(m.grid_area.bottom() as f64);
                     if left < right && top < bottom {
                         self.painted_root_tiles.push((left, top, right, bottom));
-                        let slot =
-                            BoxF::new(r.x as f64 + page.x, r.y as f64, r.w as f64, r.h as f64);
                         let icon = BoxF::new(
                             slot.x + ((r.w - m.icon_size) as f64 / 2. + 0.5).floor(),
                             slot.y + m.cell_padding_v.max(0) as f64,
@@ -2615,6 +2999,7 @@ impl Render for Launcher {
                         self.painted_cells.push(PaintedCell {
                             id: row.id.clone(),
                             slot,
+                            base_slot,
                             icon,
                             folder: None,
                         });
@@ -2624,7 +3009,10 @@ impl Render for Launcher {
                         r,
                         &m,
                         self.nav.selected == Some(page.page * capacity + i),
-                        (page.x - m.grid_area.x as f64, -(m.grid_area.y as f64)),
+                        (
+                            page.x + dx - m.grid_area.x as f64,
+                            dy - m.grid_area.y as f64,
+                        ),
                         page.x,
                         w,
                         cx,
@@ -2633,37 +3021,25 @@ impl Render for Launcher {
             }
             root = root.child(grid);
         }
+        self.root_indicator
+            .set(pages, self.motion.page(), now, true);
+        let r = m.indicator_row;
+        let g = IndicatorGeometry::centered(
+            BoxF::new(r.x as f64, r.y as f64, r.w as f64, r.h as f64),
+            m.indicator_dot_size.max(1) as f64,
+            pages,
+        );
         if pages > 1 {
-            let mut dots = place(div(), m.indicator_row)
-                .flex()
-                .items_center()
-                .justify_center()
-                .gap(px(9.));
-            let first = self.nav.page.saturating_sub(4).min(pages.saturating_sub(9));
-            for page in first..(first + 9).min(pages) {
-                let dot = m.indicator_dot_size;
-                dots = dots.child(
-                    div()
-                        .id(("page", page))
-                        .role(Role::Button)
-                        .aria_selected(page == self.nav.page)
-                        .aria_label(format!("{} {}", tr("Page"), page + 1))
-                        .cursor_pointer()
-                        .size(px((dot + 7) as f32))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(div().size(px(dot as f32)).rounded(px(dot as f32 / 2.)).bg(
-                            Rgba::from(theme.text.with_alpha(if page == self.nav.page {
-                                0.85
-                            } else {
-                                0.28
-                            })),
-                        ))
-                        .on_click(cx.listener(move |v, _, w, cx| v.turn_page(page, w, cx))),
-                );
-            }
-            root = root.child(dots);
+            self.painted_root_indicator = Some(g);
+        }
+        if pages > 0 && (self.root_indicator.opacity() > 0. || self.root_indicator.animating()) {
+            root = root.child(self.indicator_element(
+                g,
+                &self.root_indicator,
+                IndicatorOwner::Root,
+                w,
+                cx,
+            ));
         }
         // Use Toolkit's real editable field (native IME and selection). The
         // pinned Toolkit's width/height are intrinsic; exact source resizing
@@ -2696,6 +3072,12 @@ impl Render for Launcher {
                 self.clear_folder();
             }
         }
+        self.pending_cell_moves.clear();
+        self.cell_springs.retain(|(parent, id), _| {
+            self.painted_cells
+                .iter()
+                .any(|c| &c.folder == parent && &c.id == id)
+        });
         self.schedule_frame(w, cx);
         if let Some(menu) = self.menu.clone() {
             let items = self.menu_rows(&menu.target);
