@@ -118,3 +118,76 @@ in the launcher repository.
   then and only then switch integrated shell behavior to the new provider.
   Synthetic GPUI TestPlatform replay tests local widget interaction but
   cannot substitute for this compositor/Wayland/visual acceptance.
+
+
+## Minimum remaining integration request (after standalone source qualification)
+
+The local Launcher now covers the source model and ordinary GPUI pointer/
+keyboard behavior, including actual rendered-frame replay for folder/page
+motion, drag transactions, indicator ownership and the selected/clickable
+indicator accessibility tree. This does **not** replace the source's native
+surface role or raw touch/drag authority. Do not add a second fake native
+protocol or qualify a privileged client using the ordinary preview.
+
+There are concrete dependencies outside this repository:
+
+- **Compositor:** extend the exact trusted socketpair supervisor to a selected
+  Launcher role, and implement the restricted host manager described above.
+  Its same-client layer/epoch, output/workarea/resting-Dock revision, authorized
+  wallpaper bytes and one-use activation serial must have real producer
+  implementations. The existing Dock/Panel role or a public namespace alone
+  is insufficient. The host must consume the complete outside input
+  sequence and revoke the exact layer on lock/provider switch/output loss.
+- **Native GPUI bridge:** the official locked `gpui-fast-linux = 0.1.24`
+  already reads an inherited `WAYLAND_SOCKET` (native client source
+  `src/linux/wayland/client.rs`). It does not export Dock's locally patched
+  `NativeWaylandWindow`, `configured_layer_surface`, `presented_layer` or
+  `register_dispatch` bridge (see the exact Lawn Dock `presentation_gate.rs`
+  and `task_wire.rs` implementation). Qualify one exact reviewed bridge and
+  preserve its presentation-generation checks; do not silently replace the
+  ordinary Launcher's crate or infer authority from the inherited descriptor
+  itself. A genuinely native layer is not an ordinary xdg toplevel.
+- **Toolkit control dimensions and native drag:** the pinned actual
+  `TextFieldView` computes width `max(200, prompt + margins)` and fixes height
+  at 35 logical px; source search width, height and glyph sizes are responsive.
+  Add explicit per-instance geometry and retained IME/caret layout, not an
+  scaled painted imitation. GPUI's stock Div drag threshold is fixed at 2
+  logical px; original LaunchpadCell starts icon-only drag at 10 logical px.
+  Exact native icon drag requires a real per-control admission threshold,
+  image/hotspot and pointer/touch capture tied to the same-client role. Do not
+  modify the shared engine globally just to hide the source discrepancy.
+- **Native popup/material:** the ordinary same-window menu must be replaced
+  by the shared, reviewed Toolkit popup/PopupGate presentation only after
+  pinning its exact compatible version and verifying the authorized surface
+  with the real compositor. Actual wallpaper/blur, text raster and icon
+  theme/scale comparisons require native pixels.
+
+Acceptance on the real host, in order:
+
+1. Run the existing isolated Launcher source, default and interaction suites
+   and both compiled `scripts/check-cli.sh` provider checks; then open both
+   `--preview-fixture` variants independently to establish unprivileged
+   baseline and confirm no shared configuration writes.
+2. On a separately authorized native compositor instance, test a selected
+   Classic and then FullScreen provider through the compositor's actual
+   supervised client harness, including wrong names/identities, duplicate
+   layers, stale epochs, output scale/workarea/Dock change and disconnect.
+   Require correct native first-layer admission and revocation before
+   disabling embedded fallback.
+3. With actual native input, replay source keyboard/pointer/touch sequences,
+   non-Latin IME, drag thresholds and second-touch exclusion, outside
+   press/release consumption, Dock menu pinning and one real serial-bound
+   application activation. Test AT-SPI/AccessKit semantic actions separately
+   from the physical pointer owner (the local tests inspect the actual
+   rendered accessibility tree; GPUI's test transport does not expose external
+   AT-SPI action delivery).
+4. Compare matched source/native captures on the same wallpaper, output
+   geometry, scale and light/dark theme (Classic side/bottom Dock and compact
+   window, FullScreen 720p/1080p/wide output). Inspect folder overlay,
+   thumbnail, label/new mark/selection, moving cells and actual icon drag
+   pixels, popups and search text/IME/caret. Validate raw touch and no
+   unnecessary idle redraw with a real frame/input trace.
+5. Only when both modes meet those gates, migrate Dock/provider selection and
+   remove the integrated launcher fallback through separately reviewed
+   compositor/Dock changes. No native CI or changes to those repositories
+   are authorized by this Launcher-only checklist.

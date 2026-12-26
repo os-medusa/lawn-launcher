@@ -1270,3 +1270,159 @@ fn actual_new_mark_uses_native_first_line_and_fullscreen_wraps_two_lines() {
     );
     assert!(w.read(|v, _| !v.painted_marks.borrow().contains_key("app00")));
 }
+#[test]
+fn semantic_indicator_selection_never_steals_a_real_pointer_owner_or_uses_stale_page() {
+    let (_app, mut w) = fixture(Variant::Classic, 800, 500, true, Some(60));
+    let g = w.read(|v, _| v.painted_root_indicator.unwrap());
+    let p1 = point_for_box(g.dot_rect(1));
+    w.simulate_mouse_move(p1);
+    w.draw();
+    w.simulate_mouse_down(p1, MouseButton::Left);
+    w.draw();
+    assert!(w.read(|v, _| v.nav.page == 1 && v.indicator_owner == Some(IndicatorOwner::Root)));
+    // The handler registered on the actual accessible node delegates here.
+    // Test the boundary with a mounted real window; do not claim a native
+    // AT-SPI message was dispatched by GPUI's private test transport.
+    w.update(|v, w, cx| v.semantic_indicator_pick(IndicatorOwner::Root, 2, w, cx));
+    w.draw();
+    assert_eq!(w.read(|v, _| v.nav.page), 1);
+    w.simulate_mouse_up(p1, MouseButton::Left);
+    w.draw();
+    w.update(|v, w, cx| v.semantic_indicator_pick(IndicatorOwner::Root, 2, w, cx));
+    w.draw();
+    assert!(w.read(|v, _| v.nav.page == 2 && v.indicator_owner.is_none()));
+    w.update(|v, w, cx| v.semantic_indicator_pick(IndicatorOwner::Root, 99, w, cx));
+    w.draw();
+    assert_eq!(w.read(|v, _| v.nav.page), 2);
+}
+#[gpui::test]
+fn actual_accessibility_tree_exposes_selected_and_click_on_visible_indicator_nodes(
+    cx: &mut gpui::TestAppContext,
+) {
+    let (tx, _) = async_channel::unbounded();
+    let mut session = Session::new(Variant::Classic, true, true, tx).unwrap();
+    let mut model = Model::new(Layout::default());
+    model.reconcile(
+        (0..60)
+            .map(|n| CatalogApp {
+                id: format!("app{n:02}"),
+                name: format!("Application {n:02}"),
+                categories: vec!["Utility".into()],
+                ..Default::default()
+            })
+            .collect(),
+    );
+    session.model = model;
+    let session = Rc::new(RefCell::new(session));
+    let owned = session.clone();
+    cx.update(|cx| {
+        lawn_toolkit::ui::init(cx);
+        let mut visibility = Visibility::default();
+        assert_eq!(visibility.request(Request::Show), Change::Open(1));
+        assert!(visibility.complete(1, true));
+        cx.set_global(Owner {
+            session: owned,
+            visibility,
+            window: None,
+            pending: None,
+        });
+    });
+    let handle = cx.open_window(size(px(800.), px(500.)), move |w, cx| {
+        Launcher::new(session, 1, w, cx)
+    });
+    let root = handle.root(cx).unwrap();
+    let mut visual = gpui::VisualTestContext::from_window(handle.into(), cx);
+    visual.simulate_accessibility_activation();
+    let tree = visual.update(|w, cx| {
+        w.refresh();
+        w.draw(cx).clear(cx);
+        assert!(w.is_a11y_active());
+        w.debug_a11y_tree_json()
+            .expect("active GPUI native a11y tree")
+    });
+    // GPUI's public debug schema groups each node's ARIA properties
+    // in one JSON object; labels in this inert fixture contain no braces.
+    let page = |n| -> String {
+        let label = format!("\"label\": \"{} {}\"", tr("Page"), n);
+        tree.split("\"aria\": {")
+            .skip(1)
+            .filter_map(|v| v.split('}').next())
+            .find(|aria| aria.contains(&label))
+            .expect("visible page button")
+            .to_owned()
+    };
+    let first = page(1);
+    let second = page(2);
+    assert!(
+        first.contains("\"selected\": true")
+            && first.contains("\"Click\"")
+            && first.contains("\"Button\"")
+    );
+    assert!(second.contains("\"selected\": false") && second.contains("\"Click\""));
+    let selected_tree = visual.update(|w, cx| {
+        root.update(cx, |v, cx| {
+            v.semantic_indicator_pick(IndicatorOwner::Root, 2, w, cx)
+        });
+        w.refresh();
+        w.draw(cx).clear(cx);
+        w.debug_a11y_tree_json().unwrap()
+    });
+    let node = |json: &str, n: usize| -> String {
+        let label = format!("\"label\": \"{} {}\"", tr("Page"), n);
+        json.split("\"aria\": {")
+            .skip(1)
+            .filter_map(|v| v.split('}').next())
+            .find(|aria| aria.contains(&label))
+            .expect("actual visible accessible page")
+            .to_owned()
+    };
+    assert!(node(&selected_tree, 3).contains("\"selected\": true"));
+    assert!(node(&selected_tree, 1).contains("\"selected\": false"));
+    let id = visual.update(|w, cx| {
+        root.update(cx, |v, cx| {
+            let id = {
+                let mut s = v.session.borrow_mut();
+                let id = s.model.merge_named("app01", "app00", "Group").unwrap();
+                for i in 2..25 {
+                    assert!(s.model.move_to_folder(&format!("app{i:02}"), &id));
+                }
+                id
+            };
+            v.reconcile_after_model_change(w, cx);
+            v.open_folder(&id, cx.background_executor().now());
+            cx.notify();
+            id
+        })
+    });
+    visual.executor().advance_clock(folder::OPEN_DURATION);
+    let folder_tree = visual.update(|w, cx| {
+        w.refresh();
+        w.draw(cx).clear(cx);
+        w.debug_a11y_tree_json().unwrap()
+    });
+    let first_label = format!("\"label\": \"{} 1\"", tr("Page"));
+    assert_eq!(
+        folder_tree.matches(&first_label).count(),
+        1,
+        "modal folder exposes one semantic indicator, not background root"
+    );
+    assert!(node(&folder_tree, 1).contains("\"selected\": true"));
+    let current = visual.update(|w, cx| {
+        root.update(cx, |v, cx| {
+            let root_page = v.nav.page;
+            v.semantic_indicator_pick(IndicatorOwner::Root, 0, w, cx);
+            assert_eq!(v.nav.page, root_page);
+            v.semantic_indicator_pick(IndicatorOwner::Folder("folder:999".into()), 2, w, cx);
+            assert_eq!(v.folder_page, 0);
+            v.semantic_indicator_pick(IndicatorOwner::Folder(id), 2, w, cx);
+            v.folder_page
+        })
+    });
+    assert_eq!(current, 2);
+    let folder_selected = visual.update(|w, cx| {
+        w.refresh();
+        w.draw(cx).clear(cx);
+        w.debug_a11y_tree_json().unwrap()
+    });
+    assert!(node(&folder_selected, 3).contains("\"selected\": true"));
+}

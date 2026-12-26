@@ -55,7 +55,11 @@ The upstream and fork fixtures are distinct:
   spacing, padding and half-spacing picker range. Root and folder share the
   original press/move picker with one admitted pointer owner, 200 ms out-cubic
   opacity and 160 ms linear per-dot alpha, without truncating the root to nine
-  logical pages. Actual window-capture move/release keeps the picker owner even
+  logical pages. Accessible dot Buttons expose current selected state and
+  explicit semantic Click rather than synthesizing another pointer owner; modal
+  folder hides the background root indicator semantics, stale or clipped
+  targets and any held physical gesture reject semantic activation. Source
+  keyboard arrows/Enter and Tab order are unchanged. Actual window-capture move/release keeps the picker owner even
   above the grid or dismiss backdrop. Unchanged idle state requests no frames.
   Folder name Escape/outside press respectively
   discard/commit the draft. Closing keeps a modal input barrier through the
@@ -74,7 +78,8 @@ The upstream and fork fixtures are distinct:
   Folder previews now show up to nine icons in source 3×3 geometry, 360 ms
   out-back new group and 300 ms sine pulse/added-thumbnail opacity. The
   original icon-expanded merge plate, contrast rule, two-line label geometry
-  and first-line New mark are drawn from the current Toolkit font/layout,
+  and first-line New mark are drawn from the current Toolkit font/layout
+  (only a selected visible cell needs the extra height measurement),
   not a guessed text width or icon-corner badge. Local previews never launch applications
   or write user state, and do not dismiss each other on activation.
 - Atomic shared TOML and per-provider theme settings; no reading or writing

@@ -1120,6 +1120,62 @@ impl Launcher {
             }
         }
     }
+    /// Semantic page activation never synthesizes a press/move/release,
+    /// never issues an activation token, and cannot steal a physical gesture.
+    fn semantic_indicator_pick(
+        &mut self,
+        owner: IndicatorOwner,
+        page: usize,
+        w: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.indicator_owner.is_some()
+            || self.drag.is_some()
+            || self.motion.pressed()
+            || self.folder_pages.pressed()
+            || self.menu.is_some()
+            || self.closing_folder.is_some()
+            || self.rename.is_some()
+        {
+            return;
+        }
+        let m = self.metrics(w);
+        if self.painted_extent != (m.width, m.height) {
+            return;
+        }
+        let g = match &owner {
+            IndicatorOwner::Root if self.folder.is_none() => self.painted_root_indicator,
+            IndicatorOwner::Folder(id) if self.folder.as_deref() == Some(id) => {
+                self.painted_folder_indicator
+            }
+            _ => None,
+        };
+        let Some(g) = g.filter(|g| g.count > 1 && page < g.count) else {
+            return;
+        };
+        let dot = g.dot_rect(page);
+        // Reject stale/fully clipped accessibility targets just as the
+        // actual currently painted indicator excludes them.
+        if dot.right() <= 0.
+            || dot.x >= m.width as f64
+            || dot.bottom() <= 0.
+            || dot.y >= m.height as f64
+        {
+            return;
+        }
+        match owner {
+            IndicatorOwner::Root => {
+                if page != self.nav.page {
+                    self.turn_page(page, w, cx)
+                }
+            }
+            IndicatorOwner::Folder(_) => {
+                if page != self.folder_page {
+                    self.folder_turn(page, w, cx)
+                }
+            }
+        }
+    }
     fn indicator_element(
         &self,
         g: IndicatorGeometry,
@@ -1142,29 +1198,63 @@ impl Launcher {
                 "root-indicator"
             })
             .opacity(state.opacity() as f32);
-        if g.count > 1 {
+        let active = g.count > 1
+            && self.closing_folder.is_none()
+            && match &owner {
+                IndicatorOwner::Root => self.folder.is_none(),
+                IndicatorOwner::Folder(id) => self.folder.as_deref() == Some(id),
+            };
+        if active {
+            let pointer_owner = owner.clone();
             el = el.occlude().cursor_pointer().on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |v, e: &gpui::MouseDownEvent, w, cx| {
-                    v.indicator_press(owner.clone(), e.position, w, cx)
+                    v.indicator_press(pointer_owner.clone(), e.position, w, cx)
                 }),
             );
         }
         let viewport = f32::from(w.viewport_size().width) as f64;
+        let viewport_h = f32::from(w.viewport_size().height) as f64;
+        let current = if folder {
+            self.folder_page
+        } else {
+            self.nav.page
+        };
         for i in g.visible(0., viewport) {
             let r = g.dot_rect(i);
+            if r.right() <= 0. || r.x >= viewport || r.bottom() <= 0. || r.y >= viewport_h {
+                continue;
+            }
             let local = BoxF::new(r.x - g.bounds.x, r.y - g.bounds.y, r.w, r.h);
-            el = el.child(
-                place_box(div(), local)
-                    .id((if folder { "folder-page" } else { "page" }, i))
-                    .role(Role::Button)
-                    .aria_label(format!("{} {}", tr("Page"), i + 1))
-                    .rounded(px(g.dot as f32 / 2.))
-                    .bg(Rgba {
-                        a: state.alpha(i) as f32,
-                        ..ink
-                    }),
-            );
+            let dot = place_box(div(), local)
+                .rounded(px(g.dot as f32 / 2.))
+                .bg(Rgba {
+                    a: state.alpha(i) as f32,
+                    ..ink
+                });
+            if active {
+                let weak = cx.weak_entity();
+                let action_owner = owner.clone();
+                // AccessKit Click is a semantic operation directly on the
+                // current page; unlike on_click it does not create an extra
+                // physical pointer handler. Source keyboard arrows/Enter and
+                // Tab focus order remain unchanged.
+                el = el.child(
+                    dot.id((if folder { "folder-page" } else { "page" }, i))
+                        .role(Role::Button)
+                        .aria_label(format!("{} {}", tr("Page"), i + 1))
+                        .aria_selected(i == current)
+                        .aria_position_in_set(i + 1)
+                        .aria_size_of_set(g.count)
+                        .on_a11y_action(gpui::AccessibleAction::Click, move |_, w, cx| {
+                            let _ = weak.update(cx, |v, cx| {
+                                v.semantic_indicator_pick(action_owner.clone(), i, w, cx)
+                            });
+                        }),
+                );
+            } else {
+                el = el.child(dot);
+            }
         }
         el.into_any_element()
     }
@@ -2398,14 +2488,18 @@ impl Launcher {
         };
         text.set_color(Some(ink.into()));
         let selection_y = (m.cell_padding_v - m.selection_padding).max(0) as f64;
-        let selection_h = (rect.h as f64 - selection_y)
-            .min(
-                label_y
-                    + text.height_for_width(label_width, w, cx)
-                    + (m.icon_size as f64 * 0.14 + 0.5).floor()
-                    - selection_y,
-            )
-            .max(0.);
+        let selection_h = if selected && self.drag.as_ref().is_none_or(|d| d.id != row.id) {
+            (rect.h as f64 - selection_y)
+                .min(
+                    label_y
+                        + text.height_for_width(label_width, w, cx)
+                        + (m.icon_size as f64 * 0.14 + 0.5).floor()
+                        - selection_y,
+                )
+                .max(0.)
+        } else {
+            0.
+        };
         // Label::clone intentionally gets a new layout cache; share this
         // exact rendered Label across its element and the mark canvas instead.
         let marker_text = Rc::new(text);
