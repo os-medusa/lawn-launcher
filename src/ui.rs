@@ -22,7 +22,7 @@ use gpui::{
     AnyElement, App, AppContext, Bounds, Context, Entity, FocusHandle, Focusable, Global,
     InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels, Point, Render, Rgba, Role,
     StatefulInteractiveElement, Styled, Subscription, Task, TitlebarOptions, Window,
-    WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind,
+    WindowBackgroundAppearance, WindowBounds, WindowDecorations, WindowHandle, WindowKind,
     WindowOptions, div, px, size,
 };
 use lawn_toolkit::{
@@ -40,6 +40,8 @@ use lawn_toolkit::{
         theme::Theme,
     },
 };
+#[path = "appearance.rs"]
+mod appearance;
 use std::{
     cell::RefCell,
     collections::BTreeMap,
@@ -373,6 +375,10 @@ fn open(generation: u64, cx: &mut App) {
             title: Some(kind.title().into()),
             ..Default::default()
         }),
+        window_decorations: (!preview).then_some(WindowDecorations::Client),
+        is_movable: preview,
+        is_resizable: preview,
+        is_minimizable: preview,
         app_id: Some(kind.app_id().to_owned()),
         window_background: if !preview && kind == Variant::Classic {
             WindowBackgroundAppearance::Blurred
@@ -413,25 +419,7 @@ fn open(generation: u64, cx: &mut App) {
     cx.global_mut::<Owner>().pending = Some((generation, wait));
 }
 fn set_theme(pref: ThemePreference, w: &Window, cx: &mut App) {
-    let dark = match pref {
-        ThemePreference::Dark => true,
-        ThemePreference::Light => false,
-        ThemePreference::System => matches!(
-            w.appearance(),
-            WindowAppearance::Dark | WindowAppearance::VibrantDark
-        ),
-    };
-    let mut theme = if dark { Theme::dark() } else { Theme::light() };
-    // No dependency on the legacy appearance service, icon theme or settings.
-    theme.icon_theme = std::env::var("XDG_ICON_THEME")
-        .ok()
-        .filter(|s| {
-            !s.is_empty()
-                && s.bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
-        })
-        .unwrap_or_else(|| "hicolor".into());
-    Theme::set_current(theme, cx);
+    appearance::sync(pref, w.appearance(), cx);
 }
 pub fn run(kind: Variant, mode: Mode) -> Result<(), Box<dyn std::error::Error>> {
     if mode == Mode::List {
@@ -468,6 +456,7 @@ pub fn run(kind: Variant, mode: Mode) -> Result<(), Box<dyn std::error::Error>> 
     };
     gpui_platform::application().run(move |cx: &mut App| {
         lawn_toolkit::ui::init(cx);
+        appearance::install(session.borrow().theme, cx);
         cx.set_global(Owner {
             session,
             visibility: Visibility::default(),
@@ -2366,11 +2355,19 @@ fn app_icon(row: &Row, icon_size: i32, w: &Window, cx: &App) -> AnyElement {
     let scale = w.scale_factor();
     let primary = theme_icon_resolution(&theme.icon_theme, &row.icon, icon_size, f64::from(scale));
     let fallback = theme_icon_resolution(
-        "hicolor",
+        &theme.icon_theme,
         "application-x-executable",
         icon_size,
         f64::from(scale),
-    );
+    )
+    .or_else(|| {
+        theme_icon_resolution(
+            "hicolor",
+            "application-x-executable",
+            icon_size,
+            f64::from(scale),
+        )
+    });
     match icon_loader::provider_source(
         primary,
         fallback,

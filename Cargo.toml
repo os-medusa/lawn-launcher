@@ -10,7 +10,7 @@ repository = "https://github.com/os-medusa/lawn-launcher"
 [features]
 default = ["gui"]
 interaction-tests = ["gui", "gpui/test-support", "lawn-toolkit/gpui-test-support"]
-gui = ["dep:gpui", "dep:gpui_platform", "dep:lawn-toolkit", "dep:async-channel", "dep:zbus", "dep:icu_casemap"]
+gui = ["dep:gpui", "dep:gpui_platform", "dep:lawn-toolkit", "dep:async-channel", "dep:zbus", "dep:icu_casemap", "dep:futures-lite"]
 
 [dependencies]
 lawn-launcher-selection = { path = "selection" }
@@ -18,8 +18,9 @@ libc = "=0.2.192"
 toml = "=0.9.12"
 gpui = { package = "gpui-fast", version = "=0.1.24", default-features = false, optional = true }
 gpui_platform = { package = "gpui-fast-platform", version = "=0.1.24", features = ["wayland"], default-features = false, optional = true }
-lawn-toolkit = { path = "deps/lawn-toolkit", default-features = false, features = ["gpui-fast"], optional = true }
+lawn-toolkit = { path = "deps/lawn-toolkit", default-features = false, features = ["gpui-fast", "dbus"], optional = true }
 async-channel = { version = "=2.5.0", optional = true }
+futures-lite = { version = "=2.7.0", optional = true }
 zbus = { version = "=5.19.0", default-features = false, features = ["async-io", "blocking-api"], optional = true }
 icu_casemap = { version = "=2.4.0", default-features = false, features = ["compiled_data"], optional = true }
 
