@@ -8,6 +8,7 @@ use crate::{
     config::{Paths, Snapshot, ThemePreference},
     metrics::{Direction, Margins, Metrics, Rect, pages_for},
     model::{ALL, FAVORITES, Layout, Model, Row},
+    motion::{PageMotion, SwipeEnd, SwipeSource},
     navigation::{Navigation, StableSelection},
     provider::{Change, Request, Visibility},
     service,
@@ -537,6 +538,10 @@ struct Launcher {
     search: Entity<TextFieldView>,
     nav: Navigation,
     selected: StableSelection,
+    motion: PageMotion,
+    frame_pending: bool,
+    painted_extent: (i32, i32),
+    painted_root_tiles: Vec<(f64, f64, f64, f64)>,
     folder: Option<String>,
     folder_page: usize,
     folder_selected: Option<usize>,
@@ -581,7 +586,7 @@ impl Launcher {
                         .timer(Duration::from_millis(150))
                         .await;
                     let _ = weak.update(cx, |v, cx| {
-                        v.apply_query(&value);
+                        v.apply_query(&value, cx.background_executor().now());
                         cx.notify();
                     });
                 }));
@@ -634,6 +639,10 @@ impl Launcher {
             search,
             nav,
             selected: StableSelection::default(),
+            motion: PageMotion::new(0.0, 0),
+            frame_pending: false,
+            painted_extent: (0, 0),
+            painted_root_tiles: Vec::new(),
             folder: None,
             folder_page: 0,
             folder_selected: None,
@@ -671,7 +680,142 @@ impl Launcher {
             Metrics::fullscreen(width, height, Margins::default())
         }
     }
-    fn apply_query(&mut self, value: &str) {
+    fn sync_motion(&mut self, m: &Metrics, total: usize, now: Instant) {
+        let capacity = m.page_count.max(1) as usize;
+        let pages = pages_for(total, capacity);
+        self.nav.clamp(total, capacity);
+        self.motion.set_layout(m.width.max(1) as f64, pages, now);
+        if !self.motion.swiping() && self.motion.page() != Some(self.nav.page) && pages > 0 {
+            self.motion.jump_to_page(self.nav.page, now);
+        }
+    }
+    fn turn_page(&mut self, page: usize, w: &Window, cx: &mut Context<Self>) {
+        let m = self.metrics(w);
+        let total = self.session.borrow().rows().len();
+        let now = cx.background_executor().now();
+        self.sync_motion(&m, total, now);
+        self.motion.go_to_page(page, now);
+        self.nav.set_page(
+            self.motion.page().unwrap_or(0),
+            total,
+            m.page_count.max(1) as usize,
+        );
+        self.selected.clear();
+        self.menu = None;
+        cx.notify();
+    }
+    fn schedule_frame(&mut self, w: &Window, cx: &mut Context<Self>) {
+        // One frame callback only while a slide is active, none when idle.
+        if self.motion.animating() && !self.frame_pending {
+            self.frame_pending = true;
+            let weak = cx.weak_entity();
+            w.on_next_frame(move |_, cx| {
+                let _ = weak.update(cx, |v, cx| {
+                    v.frame_pending = false;
+                    cx.notify();
+                });
+            });
+        }
+    }
+    /// Hit testing is bound to the last actual rendered/clipped positions,
+    /// including during a slide. A newer clock sample is not a painted frame.
+    fn root_tile_hit(&self, x: f64, y: f64) -> bool {
+        self.painted_root_tiles
+            .iter()
+            .any(|&(left, top, right, bottom)| x >= left && x < right && y >= top && y < bottom)
+    }
+    fn background_hit(&mut self, point: Point<Pixels>, w: &Window, now: Instant) -> bool {
+        if self.folder.is_some() || self.menu.is_some() || self.rename.is_some() {
+            return false;
+        }
+        let m = self.metrics(w);
+        if self.painted_extent != (m.width, m.height) {
+            return false;
+        }
+        let total = self.session.borrow().rows().len();
+        self.sync_motion(&m, total, now);
+        let x = f32::from(point.x) as f64;
+        let y = f32::from(point.y) as f64;
+        !point_in(m.search_row, x, y)
+            && !point_in(m.indicator_row, x, y)
+            && !point_in(m.sidebar, x, y)
+            && !point_in(m.grid_header, x, y)
+            && !self.root_tile_hit(x, y)
+    }
+    fn pointer_down(&mut self, e: &gpui::MouseDownEvent, w: &Window, cx: &mut Context<Self>) {
+        let now = cx.background_executor().now();
+        if self.background_hit(e.position, w, now)
+            && self
+                .motion
+                .begin_swipe(SwipeSource::Pointer, f32::from(e.position.x) as f64, now)
+        {
+            cx.stop_propagation();
+        }
+    }
+    fn pointer_move(&mut self, e: &gpui::MouseMoveEvent, w: &Window, cx: &mut Context<Self>) {
+        if !self.motion.pressed() {
+            return;
+        }
+        let now = cx.background_executor().now();
+        if e.pressed_button != Some(MouseButton::Left) {
+            self.cancel_pointer(w, cx);
+            return;
+        }
+        if self
+            .motion
+            .update_swipe(SwipeSource::Pointer, f32::from(e.position.x) as f64, now)
+        {
+            self.selected.clear();
+            self.nav.selected = None;
+            cx.stop_propagation();
+            cx.notify();
+        }
+    }
+    fn cancel_pointer(&mut self, w: &Window, cx: &mut Context<Self>) {
+        if !self.motion.pressed() {
+            return;
+        }
+        self.motion.cancel_swipe(cx.background_executor().now());
+        let total = self.session.borrow().rows().len();
+        self.nav.set_page(
+            self.motion.page().unwrap_or(0),
+            total,
+            self.metrics(w).page_count.max(1) as usize,
+        );
+        self.selected.clear();
+        cx.notify();
+    }
+    fn pointer_up(&mut self, e: &gpui::MouseUpEvent, w: &mut Window, cx: &mut Context<Self>) {
+        if !self.motion.pressed() {
+            return;
+        }
+        let now = cx.background_executor().now();
+        let outcome =
+            self.motion
+                .end_swipe(SwipeSource::Pointer, f32::from(e.position.x) as f64, now);
+        cx.stop_propagation();
+        match outcome {
+            SwipeEnd::Settled { page } => {
+                let total = self.session.borrow().rows().len();
+                self.nav
+                    .set_page(page, total, self.metrics(w).page_count.max(1) as usize);
+                self.selected.clear();
+                cx.notify();
+            }
+            SwipeEnd::Click => {
+                let fullscreen_normal = {
+                    let s = self.session.borrow();
+                    s.kind == Variant::FullScreen && !s.preview && s.launching.is_none()
+                };
+                if fullscreen_normal && self.background_hit(e.position, w, now) {
+                    self.store_home();
+                    w.remove_window();
+                }
+            }
+            SwipeEnd::Ignored => {}
+        }
+    }
+    fn apply_query(&mut self, value: &str, now: Instant) {
         self.folder = None;
         self.rename = None;
         self.rename_sub = None;
@@ -682,19 +826,24 @@ impl Launcher {
         self.nav
             .query(!value.trim().is_empty(), rows.len(), origin_all);
         self.selected.capture(&rows, self.nav.selected);
+        self.motion.finish(now);
+        self.motion.jump_to_page(self.nav.page, now);
         self.folder_identity.clear();
     }
     fn flush_query(&mut self, cx: &App) {
         self.search_task = None;
         let value = self.search.read(cx).field.text().to_owned();
         if self.session.borrow().model.query() != value.trim() {
-            self.apply_query(&value);
+            self.apply_query(&value, cx.background_executor().now());
         }
     }
     fn select_category(&mut self, id: &str, w: &mut Window, cx: &mut Context<Self>) {
         let was_all = self.session.borrow().model.category() == ALL;
         self.session.borrow_mut().model.select_category(id);
         self.nav.category(was_all, id == ALL);
+        let now = cx.background_executor().now();
+        self.motion.finish(now);
+        self.motion.jump_to_page(self.nav.page, now);
         self.selected.clear();
         self.folder_identity.clear();
         self.folder = None;
@@ -938,6 +1087,9 @@ impl Launcher {
         self.reconcile_after_model_change(w, cx);
     }
     fn open_menu(&mut self, target: MenuTarget, position: Point<Pixels>, cx: &mut Context<Self>) {
+        if self.motion.pressed() {
+            return;
+        }
         self.menu = Some(Menu { target, position });
         self.menu_index = 0;
         cx.notify();
@@ -945,6 +1097,13 @@ impl Launcher {
     fn key(&mut self, e: &gpui::KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
         let k = &e.keystroke;
         let key = k.key.as_str();
+        // A background press owns its release. A concurrent keyboard input
+        // must not create a child popup, change the selected row or steal it.
+        // Escape still dismisses/cancels the whole current view.
+        if self.motion.pressed() && key != "escape" {
+            cx.stop_propagation();
+            return;
+        }
         if key == "escape" {
             if self.menu.take().is_some() {
             } else if self.rename.take().is_some() {
@@ -1033,10 +1192,14 @@ impl Launcher {
             } else {
                 let rows = self.session.borrow().rows();
                 let cap = metrics.page_count.max(1) as usize;
-                self.nav.clamp(rows.len(), cap);
+                let now = cx.background_executor().now();
+                self.sync_motion(&metrics, rows.len(), now);
                 self.nav.selected = self.selected.resolve(&rows, self.nav.page, cap);
                 self.nav
                     .arrow(dir, rows.len(), metrics.columns as usize, cap);
+                if self.motion.page() != Some(self.nav.page) {
+                    self.motion.go_to_page(self.nav.page, now);
+                }
                 self.selected.capture(&rows, self.nav.selected);
             }
             cx.stop_propagation();
@@ -1081,24 +1244,33 @@ impl Launcher {
         }
     }
     fn wheel(&mut self, e: &gpui::ScrollEvent, w: &Window, cx: &mut Context<Self>) {
-        let now = Instant::now();
-        if self
-            .last_scroll
-            .is_none_or(|t| now.duration_since(t) > Duration::from_millis(250))
-        {
-            self.scroll = 0.;
+        if self.motion.pressed() {
+            cx.stop_propagation();
+            return;
         }
-        self.last_scroll = Some(now);
-        let delta = e.delta.pixel_delta(px(40.));
-        let x = f32::from(delta.x);
-        let y = f32::from(delta.y);
-        self.scroll += if x.abs() > y.abs() { x } else { y };
-        if self.scroll.abs() >= 120. {
-            let next = self.scroll < 0.;
-            self.scroll = 0.;
-            let m = self.metrics(w);
-            if let Some(id) = &self.folder {
-                if let Some(row) = self.session.borrow().model.row(id) {
+        let now = cx.background_executor().now();
+        let m = self.metrics(w);
+        // GPUI Wayland maps raw value120 to NEGATIVE 3 lines/notch. Recover
+        // exact notch units. Continuous logical pixels/pages use the nearest
+        // available normalized units; physical touch samples remain native work.
+        let (x, y) = match e.delta {
+            gpui::ScrollDelta::Lines(p) => (-40.0 * p.x as f64, -40.0 * p.y as f64),
+            gpui::ScrollDelta::Pixels(p) => (-f32::from(p.x) as f64, -f32::from(p.y) as f64),
+            gpui::ScrollDelta::Pages(p) => (-120.0 * p.x as f64, -120.0 * p.y as f64),
+        };
+        if let Some(id) = self.folder.clone() {
+            if self
+                .last_scroll
+                .is_none_or(|t| now.duration_since(t) > Duration::from_millis(250))
+            {
+                self.scroll = 0.;
+            }
+            self.last_scroll = Some(now);
+            self.scroll += if y != 0.0 { y as f32 } else { x as f32 };
+            if self.scroll.abs() >= 120.0 {
+                let next = self.scroll > 0.;
+                self.scroll = 0.;
+                if let Some(row) = self.session.borrow().model.row(&id) {
                     let (_, cap) = folder_capacity(&m);
                     self.folder_page = (if next {
                         self.folder_page + 1
@@ -1108,19 +1280,28 @@ impl Launcher {
                     .min(pages_for(row.children.len(), cap).saturating_sub(1));
                     self.folder_selected = None;
                     self.folder_identity.clear();
+                    cx.notify();
                 }
-            } else {
-                let total = self.session.borrow().rows().len();
-                let candidate = if next {
-                    self.nav.page + 1
-                } else {
-                    self.nav.page.saturating_sub(1)
-                };
-                self.nav.set_page(candidate, total, m.page_count as usize);
-                self.selected.clear();
             }
             cx.stop_propagation();
+            return;
+        }
+        if self.menu.is_some() {
+            return;
+        }
+        let total = self.session.borrow().rows().len();
+        self.sync_motion(&m, total, now);
+        if self.motion.wheel(x, y, now) {
+            self.nav.set_page(
+                self.motion.page().unwrap_or(0),
+                total,
+                m.page_count.max(1) as usize,
+            );
+            self.selected.clear();
             cx.notify();
+        }
+        if x != 0.0 || y != 0.0 {
+            cx.stop_propagation();
         }
     }
     fn drop_item(
@@ -1128,6 +1309,7 @@ impl Launcher {
         drag: &DragItem,
         target: &str,
         rect: Rect,
+        screen_offset_x: f64,
         w: &Window,
         cx: &mut Context<Self>,
     ) {
@@ -1137,9 +1319,10 @@ impl Launcher {
         {
             return;
         }
-        let x = f32::from(w.mouse_position().x);
-        let center =
-            x > rect.x as f32 + rect.w as f32 * 0.25 && x < rect.x as f32 + rect.w as f32 * 0.75;
+        let x = f32::from(w.mouse_position().x) as f64;
+        let left = rect.x as f64 + screen_offset_x;
+        let center = x > left + rect.w as f64 * 0.25 && x < left + rect.w as f64 * 0.75;
+        let old_layout = self.session.borrow().model.layout().clone();
         self.session.borrow_mut().edit(|m| {
             if center && m.folder_of(&drag.id).is_none() && m.folder_of(target).is_none() {
                 if m.row(target).is_some_and(|r| r.is_folder()) {
@@ -1154,9 +1337,15 @@ impl Launcher {
                 m.reorder(&drag.id, Some(target));
             }
         });
+        if self.session.borrow().model.layout() != &old_layout {
+            self.motion.mark_reorder(cx.background_executor().now());
+        }
         cx.stop_propagation();
         self.reconcile_after_model_change(w, cx);
     }
+}
+fn point_in(r: Rect, x: f64, y: f64) -> bool {
+    x >= r.x as f64 && x < r.right() as f64 && y >= r.y as f64 && y < r.bottom() as f64
 }
 fn folder_capacity(m: &Metrics) -> (usize, usize) {
     let columns = m.columns.clamp(1, 4) as usize;
@@ -1371,6 +1560,8 @@ impl Launcher {
         rect: Rect,
         m: &Metrics,
         selected: bool,
+        draw_offset: (f64, f64),
+        screen_offset_x: f64,
         w: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -1415,58 +1606,57 @@ impl Launcher {
             } else {
                 1
             };
-        let mut tile = place(
-            div(),
-            Rect::new(
-                rect.x + (rect.w - m.selection_width) / 2,
-                rect.y,
-                m.selection_width,
-                rect.h,
-            ),
-        )
-        .id(format!("app-{}", row.id))
-        .role(Role::Button)
-        .aria_label(row.name.clone())
-        .aria_selected(selected)
-        .rounded(px((m.icon_size / 5).max(4) as f32))
-        .cursor_pointer()
-        .hover(move |s| s.bg(Rgba::from(theme.text.with_alpha(0.10))))
-        .flex()
-        .flex_col()
-        .items_center()
-        .pt(px(m.cell_padding_v.max(0) as f32))
-        .gap(px(m.cell_spacing as f32))
-        .child(
-            div()
-                .relative()
-                .size(px(m.icon_size as f32))
-                .child(icon)
-                .when(row.new_installed, |d| {
-                    d.child(
-                        div()
-                            .absolute()
-                            .top(px(1.))
-                            .right(px(1.))
-                            .size(px(9.))
-                            .rounded(px(4.5))
-                            .bg(Rgba::from(theme.highlight)),
-                    )
+        let mut tile = div()
+            .absolute()
+            .left(px(
+                (rect.x as f64 + (rect.w - m.selection_width) as f64 / 2.0 + draw_offset.0) as f32,
+            ))
+            .top(px((rect.y as f64 + draw_offset.1) as f32))
+            .w(px(m.selection_width.max(1) as f32))
+            .h(px(rect.h.max(1) as f32))
+            .id(format!("app-{}", row.id))
+            .role(Role::Button)
+            .aria_label(row.name.clone())
+            .aria_selected(selected)
+            .rounded(px((m.icon_size / 5).max(4) as f32))
+            .cursor_pointer()
+            .hover(move |s| s.bg(Rgba::from(theme.text.with_alpha(0.10))))
+            .flex()
+            .flex_col()
+            .items_center()
+            .pt(px(m.cell_padding_v.max(0) as f32))
+            .gap(px(m.cell_spacing as f32))
+            .child(
+                div()
+                    .relative()
+                    .size(px(m.icon_size as f32))
+                    .child(icon)
+                    .when(row.new_installed, |d| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .top(px(1.))
+                                .right(px(1.))
+                                .size(px(9.))
+                                .rounded(px(4.5))
+                                .bg(Rgba::from(theme.highlight)),
+                        )
+                    }),
+            )
+            .child(
+                text.element(w, cx)
+                    .w(px((m.selection_width - 4).max(1) as f32))
+                    .h(px(label_height as f32))
+                    .overflow_hidden(),
+            )
+            .on_click(cx.listener(move |v, _, w, cx| v.activate(&id, w, cx)))
+            .on_mouse_up(
+                MouseButton::Right,
+                cx.listener(move |v, e: &gpui::MouseUpEvent, _, cx| {
+                    cx.stop_propagation();
+                    v.open_menu(MenuTarget::Item(menu_id.clone()), e.position, cx);
                 }),
-        )
-        .child(
-            text.element(w, cx)
-                .w(px((m.selection_width - 4).max(1) as f32))
-                .h(px(label_height as f32))
-                .overflow_hidden(),
-        )
-        .on_click(cx.listener(move |v, _, w, cx| v.activate(&id, w, cx)))
-        .on_mouse_up(
-            MouseButton::Right,
-            cx.listener(move |v, e: &gpui::MouseUpEvent, _, cx| {
-                cx.stop_propagation();
-                v.open_menu(MenuTarget::Item(menu_id.clone()), e.position, cx);
-            }),
-        );
+            );
         if selected {
             tile = tile.bg(Rgba::from(theme.text.with_alpha(0.13)));
         }
@@ -1478,7 +1668,7 @@ impl Launcher {
                     })
                 })
                 .on_drop(cx.listener(move |v, item: &DragItem, w, cx| {
-                    v.drop_item(item, &target, rect, w, cx)
+                    v.drop_item(item, &target, rect, screen_offset_x, w, cx)
                 }));
         }
         tile.into_any_element()
@@ -1545,8 +1735,16 @@ impl Launcher {
                 cw,
                 ch,
             );
-            panel =
-                panel.child(self.tile(child, r, m, self.folder_selected == Some(start + i), w, cx));
+            panel = panel.child(self.tile(
+                child,
+                r,
+                m,
+                self.folder_selected == Some(start + i),
+                (0., 0.),
+                rect.x as f64,
+                w,
+                cx,
+            ));
         }
         if pages > 1 {
             let mut dots = div()
@@ -1618,8 +1816,11 @@ impl Render for Launcher {
         };
         let capacity = (m.page_count as usize).max(1);
         let pages = pages_for(rows.len(), capacity);
-        self.nav.clamp(rows.len(), capacity);
+        let now = cx.background_executor().now();
+        self.sync_motion(&m, rows.len(), now);
         self.nav.selected = self.selected.resolve(&rows, self.nav.page, capacity);
+        self.painted_extent = (m.width, m.height);
+        self.painted_root_tiles.clear();
         let mut root = div()
             .id("lawn-launcher")
             .relative()
@@ -1633,7 +1834,22 @@ impl Render for Launcher {
             }))
             .rounded(px(if kind == Variant::Classic { 18. } else { 0. }))
             .capture_key_down(cx.listener(|v, e: &gpui::KeyDownEvent, w, cx| v.key(e, w, cx)))
-            .on_scroll(cx.listener(|v, e: &gpui::ScrollEvent, w, cx| v.wheel(e, w, cx)));
+            .on_scroll(cx.listener(|v, e: &gpui::ScrollEvent, w, cx| v.wheel(e, w, cx)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|v, e: &gpui::MouseDownEvent, w, cx| v.pointer_down(e, w, cx)),
+            )
+            .on_mouse_move(
+                cx.listener(|v, e: &gpui::MouseMoveEvent, w, cx| v.pointer_move(e, w, cx)),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|v, e: &gpui::MouseUpEvent, w, cx| v.pointer_up(e, w, cx)),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|v, _, w, cx| v.cancel_pointer(w, cx)),
+            );
         if kind == Variant::Classic {
             let title = if searching {
                 tr("Search results")
@@ -1689,13 +1905,15 @@ impl Render for Launcher {
                         .child(Icon::new(glyph_name(category_glyph(&category)), 18.).element(cx))
                         .child(label(category_label(&category), 13, 400, w, cx).flex_1())
                         .child(Icon::new("chevron-down", 12.).element(cx))
-                        .on_mouse_up(
-                            MouseButton::Left,
-                            cx.listener(|v, e: &gpui::MouseUpEvent, _, cx| {
-                                cx.stop_propagation();
-                                v.open_menu(MenuTarget::Categories, e.position, cx);
-                            }),
-                        ),
+                        .on_click(cx.listener(|v, e: &gpui::ClickEvent, _, cx| {
+                            // A real picker click owns its press; a release
+                            // arriving here from a root swipe does not.
+                            if v.motion.pressed() {
+                                return;
+                            }
+                            cx.stop_propagation();
+                            v.open_menu(MenuTarget::Categories, e.position(), cx);
+                        })),
                 );
             }
         }
@@ -1715,22 +1933,40 @@ impl Render for Launcher {
                 m.grid_area,
             ));
         } else {
-            for (i, row) in rows
-                .iter()
-                .skip(self.nav.page * capacity)
-                .take(capacity)
-                .enumerate()
-            {
-                root = root.child(self.tile(
-                    row,
-                    m.cell_rect(i),
-                    &m,
-                    self.nav.selected == Some(self.nav.page * capacity + i),
-                    w,
-                    cx,
-                ));
+            let mut grid = place(div(), m.grid_area).overflow_hidden();
+            let visible = self.motion.visible_pages(now);
+            for page in visible {
+                for (i, row) in rows
+                    .iter()
+                    .skip(page.page * capacity)
+                    .take(capacity)
+                    .enumerate()
+                {
+                    let r = m.cell_rect(i);
+                    let left = (r.x as f64 + (r.w - m.selection_width) as f64 / 2.0 + page.x)
+                        .max(m.grid_area.x as f64);
+                    let right = (r.x as f64 + (r.w + m.selection_width) as f64 / 2.0 + page.x)
+                        .min(m.grid_area.right() as f64);
+                    let top = (r.y as f64).max(m.grid_area.y as f64);
+                    let bottom = (r.bottom() as f64).min(m.grid_area.bottom() as f64);
+                    if left < right && top < bottom {
+                        self.painted_root_tiles.push((left, top, right, bottom));
+                    }
+                    grid = grid.child(self.tile(
+                        row,
+                        r,
+                        &m,
+                        self.nav.selected == Some(page.page * capacity + i),
+                        (page.x - m.grid_area.x as f64, -(m.grid_area.y as f64)),
+                        page.x,
+                        w,
+                        cx,
+                    ));
+                }
             }
+            root = root.child(grid);
         }
+        self.schedule_frame(w, cx);
         if pages > 1 {
             let mut dots = place(div(), m.indicator_row)
                 .flex()
@@ -1739,7 +1975,6 @@ impl Render for Launcher {
                 .gap(px(9.));
             let first = self.nav.page.saturating_sub(4).min(pages.saturating_sub(9));
             for page in first..(first + 9).min(pages) {
-                let total = rows.len();
                 let dot = m.indicator_dot_size;
                 dots = dots.child(
                     div()
@@ -1759,12 +1994,7 @@ impl Render for Launcher {
                                 0.28
                             })),
                         ))
-                        .on_click(cx.listener(move |v, _, _, cx| {
-                            v.nav.set_page(page, total, capacity);
-                            v.selected.clear();
-                            v.menu = None;
-                            cx.notify();
-                        })),
+                        .on_click(cx.listener(move |v, _, w, cx| v.turn_page(page, w, cx))),
                 );
             }
             root = root.child(dots);
@@ -1861,39 +2091,10 @@ impl Render for Launcher {
                 )
                 .child(body);
         }
-        if kind == Variant::FullScreen && !preview {
-            // Source fullscreen dismisses blank background; ordinary xdg
-            // fullscreen still provides no trusted compositor overlay semantics.
-            root = root.on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|v, e: &gpui::MouseUpEvent, w, _| {
-                    if v.folder.is_some()
-                        || v.menu.is_some()
-                        || v.session.borrow().launching.is_some()
-                    {
-                        return;
-                    }
-                    let m = v.metrics(w);
-                    let pos = (f32::from(e.position.x), f32::from(e.position.y));
-                    let hit = |r: Rect| {
-                        pos.0 >= r.x as f32
-                            && pos.0 < r.right() as f32
-                            && pos.1 >= r.y as f32
-                            && pos.1 < r.bottom() as f32
-                    };
-                    let len = v.session.borrow().rows().len();
-                    let cap = m.page_count as usize;
-                    let occupied = len.saturating_sub(v.nav.page * cap).min(cap);
-                    if !hit(m.search_row)
-                        && !hit(m.indicator_row)
-                        && !(0..occupied).any(|i| hit(m.cell_rect(i)))
-                    {
-                        v.store_home();
-                        w.remove_window();
-                    }
-                }),
-            );
-        }
         root
     }
 }
+
+#[cfg(all(test, feature = "interaction-tests"))]
+#[path = "ui_replay.rs"]
+mod replay_tests;

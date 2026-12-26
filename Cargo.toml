@@ -9,6 +9,7 @@ repository = "https://github.com/os-medusa/lawn-launcher"
 
 [features]
 default = ["gui"]
+interaction-tests = ["gui", "gpui/test-support", "lawn-toolkit/gpui-test-support"]
 gui = ["dep:gpui", "dep:gpui_platform", "dep:lawn-toolkit", "dep:async-channel", "dep:zbus", "dep:icu_casemap"]
 
 [dependencies]

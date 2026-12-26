@@ -15,7 +15,7 @@ the authoritative Lawn Toolkit installed application catalog, Unicode search,
 shared ordered layout/folders/new badges, and distinct provider preferences.
 Classic exposes Favorites and populated categories; Favorites are independent
 of Dock pins. Source references and limitations are in
-[parity.md](docs/parity.md). **Initial standalone implementation, not yet a
+[parity.md](docs/parity.md); the proposed privileged integration and real native acceptance are in [native-integration.md](docs/native-integration.md). **Initial standalone implementation, not yet a
 claim of full 1:1 native compositor behavior.**
 
 ## Build and launch
@@ -30,6 +30,8 @@ scripts/prepare-deps.sh
 cargo build --locked --bins
 cargo test --locked --no-default-features --lib
 cargo test --locked --lib
+# Actual widget events/geometry using GPUI TestPlatform, no native display:
+cargo test --locked --features interaction-tests --lib
 scripts/check-cli.sh "$(pwd)/target/debug"
 ```
 

@@ -4,6 +4,7 @@ mod catalog;
 pub mod config;
 pub mod metrics;
 pub mod model;
+pub mod motion;
 pub mod navigation;
 pub mod provider;
 #[cfg(feature = "gui")]
