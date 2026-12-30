@@ -1,6 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Copyright 2026 Medusa OS contributors
-// SPDX-License-Identifier: BSD-3-Clause
 //! Original 3x3 folder preview geometry and merge animation numeric curves.
 use crate::folder::BoxF;
 use crate::indicator::round;

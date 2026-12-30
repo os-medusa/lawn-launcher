@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: BSD-3-Clause
 //! Actual GPUI TestPlatform windows/input and rendered layout; no Wayland
 //! socket, GPU, native authority, real application launch or host state.
 use super::*;

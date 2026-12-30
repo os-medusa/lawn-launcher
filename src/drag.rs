@@ -1,6 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Copyright 2026 Medusa OS contributors
-// SPDX-License-Identifier: BSD-3-Clause
 //! Source hover reorder (450 ms), merge-on-drop, edge paging (600 ms).
 //! The host owns actual input and supplies last-painted target identity.
 use std::time::{Duration, Instant};

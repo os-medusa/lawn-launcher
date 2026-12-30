@@ -1,6 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Copyright 2026 Medusa OS contributors
-// SPDX-License-Identifier: BSD-3-Clause
 //! Pure logical geometry, adapted from the two original launcher implementations:
 //! windowed: b9331feaf41b332672d4f0d4302056552a5a8323;
 //! fullscreen: 1140e1204f21f9ba75d1221a5c87db1da2d8cf66.

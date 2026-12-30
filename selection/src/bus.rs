@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: BSD-3-Clause
 //! No auto-start on Hide, no well-known-name retarget after an owner lookup,
 //! and no second opening after a timeout or any ambiguous method result.
 use crate::{INTERFACE, OBJECT_PATH, Variant};

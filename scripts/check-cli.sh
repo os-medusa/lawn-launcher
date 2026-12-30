@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# SPDX-License-Identifier: BSD-3-Clause
 # Actual built binaries; isolated data/config paths. No launch, host GUI or bus.
 set -euo pipefail
 [[ $# == 1 ]] || { echo 'Usage: scripts/check-cli.sh /absolute/path/to/built/binaries' >&2; exit 2; }

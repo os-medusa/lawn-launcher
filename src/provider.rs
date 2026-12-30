@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: BSD-3-Clause
 //! UI-thread visibility intent. Late async open completions cannot resurrect a hidden provider.
 pub use lawn_launcher_selection::{INTERFACE, OBJECT_PATH};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

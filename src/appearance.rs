@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: BSD-3-Clause
 //! Read-only session appearance. Preserve the user's explicit launcher
 //! light/dark setting while following the desktop's icons, fonts and accent.
 use crate::config::ThemePreference;

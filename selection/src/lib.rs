@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: BSD-3-Clause
 //! The two providers share this wire identity with clients. Selection is shell
 //! policy, separate from the launchers' own layout and appearance preferences.
 use std::{

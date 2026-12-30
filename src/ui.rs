@@ -1,5 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// SPDX-License-Identifier: BSD-3-Clause
 //! Standalone GPUI client, adapted from Lawn Dock's ordinary launcher and
 //! original launchpad layout. No embedded compositor authority is simulated.
 use crate::{

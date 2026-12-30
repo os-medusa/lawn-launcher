@@ -42,3 +42,73 @@ dependency-preparation adaptations retain the MIT license of Lawn Dock
   No GPUI source or local patch is vendored into this repository.
   Downstream binary packaging must include applicable third-party license
   notices from the locked dependencies.
+
+
+## Consolidated file-level source notices
+
+The following is an exact transcription of the repetitive file-header notices
+from the pre-consolidation Lawn Launcher revision
+`d4b0287b4efe1d3c496d03ca8c25bc1d51ad5ed7`. Their association with the paths is
+preserved. The historical Cutefish attribution records upstream source
+provenance, not an assertion that the upstream author wrote the current Rust
+implementation. This consolidation neither modifies any license grant nor
+reassigns copyright. The original license texts (`LICENSE` and `LICENSES/`)
+and distinct third-party source headers remain intact.
+
+### Files
+
+- `scripts/check-cli.sh`
+
+```text
+# SPDX-License-Identifier: BSD-3-Clause
+```
+
+### Files
+
+- `src/model.rs`
+
+```text
+// Copyright 2026 Reion Wong <reionwong@gmail.com>
+// Copyright (c) 2026 Medusa OS contributors
+// SPDX-License-Identifier: BSD-3-Clause
+```
+
+### Files
+
+- `src/cell_motion.rs`
+- `src/drag.rs`
+- `src/indicator.rs`
+- `src/metrics.rs`
+- `src/motion.rs`
+
+```text
+// Copyright 2026 Reion Wong <reionwong@gmail.com>
+// Copyright 2026 Medusa OS contributors
+// SPDX-License-Identifier: BSD-3-Clause
+```
+
+### Files
+
+- `src/ui.rs`
+
+```text
+// Copyright 2026 Reion Wong <reionwong@gmail.com>
+// SPDX-License-Identifier: BSD-3-Clause
+```
+
+### Files
+
+- `selection/src/bus.rs`
+- `selection/src/lib.rs`
+- `src/appearance.rs`
+- `src/bin/classic.rs`
+- `src/bin/fullscreen.rs`
+- `src/lib.rs`
+- `src/navigation.rs`
+- `src/provider.rs`
+- `src/service.rs`
+- `src/ui_replay.rs`
+
+```text
+// SPDX-License-Identifier: BSD-3-Clause
+```

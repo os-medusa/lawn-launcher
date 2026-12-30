@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: BSD-3-Clause
 #[cfg(feature = "gui")]
 mod catalog;
 pub mod cell_motion;

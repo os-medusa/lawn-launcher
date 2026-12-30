@@ -1,6 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Copyright 2026 Medusa OS contributors
-// SPDX-License-Identifier: BSD-3-Clause
 //! Original LaunchpadPageIndicator geometry, 200ms opacity outCubic and
 //! 160ms per-dot linear alpha. Host provides actual painted rect and monotonic
 //! time. This model cannot grant native compositor input authority.

@@ -1,6 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Copyright (c) 2026 Medusa OS contributors
-// SPDX-License-Identifier: BSD-3-Clause
 //
 // Standalone state adapted from Lawn compositor 86927660c7290623300d660774ddb15ef24648cd
 // src/shell/launchpad/{launchpad_model.rs,launchpad_category.rs,tests.rs} and

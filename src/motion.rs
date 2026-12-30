@@ -1,6 +1,3 @@
-// Copyright 2026 Reion Wong <reionwong@gmail.com>
-// Copyright 2026 Medusa OS contributors
-// SPDX-License-Identifier: BSD-3-Clause
 //! Shared launcher page motion, adapted from the original windowed b9331fe
 //! and fullscreen 1140e launchpad_view.cpp/launchpad_tween.h, and the existing
 //! Lawn Rust port (86927660, launchpad_drag.rs/launchpad_tween.rs).

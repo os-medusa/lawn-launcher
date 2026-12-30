@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: BSD-3-Clause
 //! Ordinary view's page/search selection. Geometry and arrows remain the exact reference formulas.
 use crate::metrics::{Direction, move_selection, pages_for};
 use crate::model::Row;

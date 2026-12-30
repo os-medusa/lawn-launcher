@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: BSD-3-Clause
 //! One well-known session bus name per provider. No compositor privilege is implied by a bus request.
 use crate::{
     Variant,
