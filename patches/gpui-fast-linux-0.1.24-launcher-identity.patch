@@ -1,0 +1,49 @@
+--- a/src/linux/wayland/client.rs
++++ b/src/linux/wayland/client.rs
+@@ -1090,6 +1090,16 @@
+         None
+     }
+ 
++    /// Same-client identity of this exact live layer, including before configure.
++    /// Unlike configured_layer_surface, this does not report drawable bounds or
++    /// imply configure, mapping, presentation, or shell authorization. GPUI owns
++    /// the role and surface; guests must not commit, destroy or re-role either.
++    pub fn live_layer_identity(
++        &self,
++    ) -> Option<(zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, wl_surface::WlSurface)> {
++        self.with_window(|window| window.native_layer_identity())
++    }
++
+     pub fn configured_layer_surface(&self) -> Option<NativeWaylandLayerSurface> {
+         self.with_window(|window| window.native_layer_surface())
+     }
+--- a/src/linux/wayland/window.rs
++++ b/src/linux/wayland/window.rs
+@@ -984,6 +984,27 @@
+         })
+     }
+ 
++    pub(super) fn native_layer_identity(
++        &self,
++    ) -> Option<(zwlr_layer_surface_v1::ZwlrLayerSurfaceV1, wl_surface::WlSurface)> {
++        if !self.native_access_live() {
++            return None;
++        }
++        let state = self.state.try_borrow().ok()?;
++        let WaylandSurfaceState::LayerShell(layer) = &state.surface_state else {
++            return None;
++        };
++        let role = &layer.layer_surface;
++        let surface = &state.surface;
++        if !role.is_alive()
++            || !surface.is_alive()
++            || surface.backend().upgrade()?.last_error().is_some()
++        {
++            return None;
++        }
++        Some((role.clone(), surface.clone()))
++    }
++
+     pub(super) fn native_layer_surface(&self) -> Option<super::NativeWaylandLayerSurface> {
+         if !self.native_access_live() || !self.is_configured() {
+             return None;

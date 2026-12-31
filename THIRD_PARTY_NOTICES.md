@@ -41,7 +41,15 @@ dependency-preparation adaptations retain the MIT license of Lawn Dock
   Cargo.lock Git blob ee180d4625cada45316327f5a5eccc52195d3002,
   with the regular upstream gpui-fast-linux crate replacing Dock's local
   patched copy (SHA256 6cc51a31e5e6ced7a24010af692016d99c3748c5aaa00873e6f9179dd94e24ec).
-  No GPUI source or local patch is vendored into this repository.
+  No unpacked GPUI source is vendored. The separate, opt-in native preparation
+  uses the exact MIT Lawn Dock patch from os-medusa/lawn-dock
+  34de19fb2ebd624425cd6beec36a603be149350d,
+  `patches/gpui-fast-linux-0.1.24-dock-native.patch` (SHA256
+  eaf8fe78e071f1628e82701afbe971948b21e8d4d6d3b0f533fd4692896478fd),
+  plus a Launcher-specific identity accessor. The preparation script is
+  adapted from the same Dock revision. Preserve LICENSES/Medusa-MIT.txt,
+  upstream GPUI licenses and source notices. The normal Cargo graph still
+  uses the published crate; preparation alone does not select the patched crate.
   Downstream binary packaging must include applicable third-party license
   notices from the locked dependencies.
 
