@@ -1423,3 +1423,119 @@ fn actual_accessibility_tree_exposes_selected_and_click_on_visible_indicator_nod
     });
     assert!(node(&folder_selected, 3).contains("\"selected\": true"));
 }
+
+// Read actual debug-selector bounds from the rendered frame; no private
+// geometry witness field or substitute layout is involved.
+#[cfg(debug_assertions)]
+#[gpui::test]
+fn actual_classic_empty_favorites_uses_source_geometry_and_short_grid_rule(
+    cx: &mut gpui::TestAppContext,
+) {
+    let (tx, _) = async_channel::unbounded();
+    let mut session = Session::new(Variant::Classic, true, true, tx).unwrap();
+    assert!(session.model.set_favorite("alpha", false));
+    let session = Rc::new(RefCell::new(session));
+    let owned = session.clone();
+    cx.update(|cx| {
+        lawn_toolkit::ui::init(cx);
+        let mut visibility = Visibility::default();
+        assert_eq!(visibility.request(Request::Show), Change::Open(1));
+        assert!(visibility.complete(1, true));
+        cx.set_global(Owner {
+            session: owned,
+            visibility,
+            window: None,
+            pending: None,
+        });
+    });
+    let handle = cx.open_window(size(px(800.), px(500.)), move |w, cx| {
+        Launcher::new(session, 1, w, cx)
+    });
+    let root = handle.root(cx).unwrap();
+    let mut visual = gpui::VisualTestContext::from_window(handle.into(), cx);
+    let draw = |visual: &mut gpui::VisualTestContext| {
+        visual.update(|w, cx| {
+            w.refresh();
+            w.draw(cx).clear(cx);
+        });
+    };
+    draw(&mut visual);
+    assert!(visual.debug_bounds("empty-favorites-title").is_none());
+    let m = Metrics::classic(800, 500);
+    let favorites_button = point(px((m.sidebar.x + 50) as f32), px((m.sidebar.y + 17) as f32));
+    visual.simulate_mouse_move(favorites_button, None, Default::default());
+    draw(&mut visual);
+    visual.simulate_click(favorites_button, Default::default());
+    draw(&mut visual);
+    assert!(
+        visual.update(|_, cx| { root.read(cx).session.borrow().model.category() == FAVORITES })
+    );
+
+    for (width, height, expect_star) in [
+        (800, 500, true),
+        (390, 360, true),
+        (240, 360, true),
+        (390, 145, false),
+    ] {
+        visual.simulate_resize(size(px(width as f32), px(height as f32)));
+        draw(&mut visual);
+        let grid = Metrics::classic(width, height).grid_area;
+        let title = visual
+            .debug_bounds("empty-favorites-title")
+            .expect("actual empty Favorites title");
+        let hint = visual
+            .debug_bounds("empty-favorites-hint")
+            .expect("actual empty Favorites hint");
+        let star = visual.debug_bounds("empty-favorites-star");
+        let text_width = (grid.w - 16).clamp(1, 340);
+        let text_x = grid.x + (f64::from(grid.w - text_width) / 2.).round() as i32;
+        assert_eq!(title.size.width, px(text_width as f32));
+        assert_eq!(hint.size.width, title.size.width);
+        assert_eq!(title.origin.x, px(text_x as f32));
+        assert_eq!(hint.origin.x, title.origin.x);
+        assert!(title.size.height > px(0.));
+        assert!(hint.size.height > px(0.));
+        assert_eq!(hint.origin.y, title.origin.y + title.size.height + px(5.));
+        assert_eq!(star.is_some(), expect_star);
+        assert_eq!(
+            star.is_some(),
+            px(grid.h as f32) >= title.size.height + hint.size.height + px(60.)
+        );
+        let top = if let Some(star) = star {
+            assert_eq!(star.size, size(px(28.), px(28.)));
+            assert_eq!(
+                star.origin.x,
+                px((grid.x + (f64::from(grid.w - 28) / 2.).round() as i32) as f32)
+            );
+            assert_eq!(title.origin.y, star.origin.y + px(39.));
+            star.origin.y
+        } else {
+            title.origin.y
+        };
+        let block_height = hint.origin.y + hint.size.height - top;
+        let expected_y = grid.y as f32
+            + ((grid.h as f32 - f32::from(block_height)) / 2.)
+                .round()
+                .max(0.);
+        assert_eq!(top, px(expected_y));
+    }
+
+    // A real compact picker switch to All removes the empty-state widget;
+    // searching for an absent app must also retain the generic Not found path.
+    visual.simulate_resize(size(px(390.), px(360.)));
+    visual.simulate_keystrokes("f4 down enter");
+    draw(&mut visual);
+    assert!(visual.update(|_, cx| root.read(cx).session.borrow().model.category() == ALL));
+    assert!(visual.debug_bounds("empty-favorites-title").is_none());
+    visual.simulate_input("absent-app");
+    visual.simulate_keystrokes("down");
+    draw(&mut visual);
+    assert!(visual.update(|_, cx| root.read(cx).session.borrow().rows().is_empty()));
+    for selector in [
+        "empty-favorites-star",
+        "empty-favorites-title",
+        "empty-favorites-hint",
+    ] {
+        assert!(visual.debug_bounds(selector).is_none());
+    }
+}
