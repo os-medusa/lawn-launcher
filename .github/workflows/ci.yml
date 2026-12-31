@@ -121,6 +121,28 @@ jobs:
           # register either provider on a real user session.
           dbus-run-session -- env LAWN_LAUNCHER_TEST_PRIVATE_BUS=1 \
             cargo +1.100.1 test --locked --lib service::tests::private_bus_two_names_one_interface -- --ignored --exact
+      - name: Verify bounded Show requests on a separate private bus
+        if: ${{ !cancelled() && steps.toolkit.outcome == 'success' && steps.dependencies.outcome == 'success' }}
+        shell: bash
+        run: |
+          unset DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET DBUS_SESSION_BUS_ADDRESS DBUS_STARTER_ADDRESS DBUS_STARTER_BUS_TYPE
+          dbus-run-session -- env LAWN_LAUNCHER_TEST_PRIVATE_BUS=1 \
+            cargo +1.100.1 test --locked --lib service::tests::private_bus_show_existing_exact_owner_and_bounded_results -- --ignored --exact
+      - name: Verify offline native bridge preparation
+        if: ${{ !cancelled() && steps.toolkit.outcome == 'success' && steps.dependencies.outcome == 'success' }}
+        shell: bash
+        run: |
+          cargo +1.100.1 fetch --locked --target x86_64-unknown-linux-gnu
+          shopt -s nullglob
+          archive=
+          for candidate in "${CARGO_HOME:-$HOME/.cargo}"/registry/cache/*/gpui-fast-linux-0.1.24.crate; do
+            if printf '%s  %s\n' 6cc51a31e5e6ced7a24010af692016d99c3748c5aaa00873e6f9179dd94e24ec "$candidate" | sha256sum --check --status; then
+              archive="$candidate"
+              break
+            fi
+          done
+          test -n "$archive"
+          GPUI_FAST_LINUX_ARCHIVE="$archive" scripts/check-gpui-native-prep.sh
       - name: Lint GUI and GPUI fixture targets
         if: ${{ !cancelled() && steps.toolkit.outcome == 'success' && steps.dependencies.outcome == 'success' }}
         run: cargo +1.100.1 clippy --locked --features interaction-tests --all-targets -- -D warnings
