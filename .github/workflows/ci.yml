@@ -1,0 +1,129 @@
+name: Lawn Launcher CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+# Keep a running verification; newer pushes can replace only a pending run.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: '0'
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+  CARGO_BUILD_JOBS: '2'
+  # Development follows Toolkit main, but CI always replays the reviewed
+  # source snapshot and Cargo.lock. Updating the snapshot is a reviewed change.
+  LAWN_TOOLKIT_REV: 85f7dcd1fc710a57471da3f6140fc446ff237be4
+  LAWN_TOOLKIT_TREE: 6a1889549ae49ba350ee43c24b2823a1f18c05d2
+
+jobs:
+  core:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify pinned Rust toolchain
+        shell: bash
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal --component rustfmt --component clippy
+          rustc +1.100.1 --version
+          cargo +1.100.1 --version
+      - name: Prepare exact Toolkit snapshot
+        run: scripts/prepare-deps.sh
+      - name: Check launcher and selection formatting
+        run: |
+          cargo +1.100.1 fmt --check
+          rustfmt +1.100.1 --edition 2024 --check selection/src/lib.rs
+      - name: Verify pure model and layout
+        run: cargo +1.100.1 test --locked --no-default-features --lib
+      - name: Lint pure core
+        run: cargo +1.100.1 clippy --locked --no-default-features --all-targets -- -D warnings
+      - name: Verify locked manifest unchanged
+        if: ${{ !cancelled() }}
+        run: git diff --exit-code -- Cargo.lock
+
+  desktop:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify pinned Rust toolchain
+        shell: bash
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal --component rustfmt --component clippy
+          rustc +1.100.1 --version
+          cargo +1.100.1 --version
+      - name: Prepare exact Toolkit snapshot
+        id: toolkit
+        run: scripts/prepare-deps.sh
+      - name: Install signed Linux build dependencies
+        id: dependencies
+        timeout-minutes: 25
+        shell: bash
+        run: |
+          # Bound signed archive retries and stalled transfers. No Launcher
+          # install, provider registration, compositor or user-session start.
+          apt_options=(-o Acquire::Retries=3 -o Acquire::http::Timeout=45 -o Acquire::https::Timeout=45)
+          sudo apt-get "${apt_options[@]}" update
+          sudo apt-get "${apt_options[@]}" install -y --no-install-recommends \
+            build-essential binutils pkg-config \
+            libfontconfig-dev libfreetype-dev fonts-dejavu-core fontconfig \
+            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-dev \
+            libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libxcb-xkb-dev libudev-dev libgl-dev libegl-dev \
+            libvulkan1 dbus-daemon
+          command -v dbus-run-session
+          command -v dbus-daemon
+          # The following steps use TestPlatform or isolated CLI fixtures.
+          # They never need a real Wayland connection or GPU.
+          runtime="$(mktemp -d "$RUNNER_TEMP/lawn-runtime.XXXXXXXX")"
+          cache="$(mktemp -d "$RUNNER_TEMP/lawn-cache.XXXXXXXX")"
+          chmod 700 "$runtime" "$cache"
+          printf 'XDG_RUNTIME_DIR=%s\nXDG_CACHE_HOME=%s\n' "$runtime" "$cache" >> "$GITHUB_ENV"
+
+      # Keep gathering independent evidence even when a test reports failure;
+      # a failed step still fails the job.
+      - name: Verify default GUI library
+        if: ${{ !cancelled() && steps.toolkit.outcome == 'success' && steps.dependencies.outcome == 'success' }}
+        shell: bash
+        run: |
+          unset DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET DBUS_SESSION_BUS_ADDRESS DBUS_STARTER_ADDRESS DBUS_STARTER_BUS_TYPE
+          cargo +1.100.1 test --locked --lib
+      - name: Verify actual GPUI widget input and geometry
+        if: ${{ !cancelled() && steps.toolkit.outcome == 'success' && steps.dependencies.outcome == 'success' }}
+        shell: bash
+        run: |
+          unset DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET DBUS_SESSION_BUS_ADDRESS DBUS_STARTER_ADDRESS DBUS_STARTER_BUS_TYPE
+          cargo +1.100.1 test --locked --features interaction-tests --lib
+      - name: Build both independent launcher binaries
+        id: binaries
+        if: ${{ !cancelled() && steps.toolkit.outcome == 'success' && steps.dependencies.outcome == 'success' }}
+        run: cargo +1.100.1 build --locked --bins
+      - name: Verify isolated CLI and synthetic catalog
+        if: ${{ !cancelled() && steps.binaries.outcome == 'success' }}
+        run: scripts/check-cli.sh "$(pwd)/target/debug"
+      - name: Verify exact provider interface on an isolated session bus
+        if: ${{ !cancelled() && steps.toolkit.outcome == 'success' && steps.dependencies.outcome == 'success' }}
+        shell: bash
+        run: |
+          unset DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET DBUS_SESSION_BUS_ADDRESS DBUS_STARTER_ADDRESS DBUS_STARTER_BUS_TYPE
+          # This creates a new private bus just for the test. It does not
+          # register either provider on a real user session.
+          dbus-run-session -- env LAWN_LAUNCHER_TEST_PRIVATE_BUS=1 \
+            cargo +1.100.1 test --locked --lib service::tests::private_bus_two_names_one_interface -- --ignored --exact
+      - name: Lint GUI and GPUI fixture targets
+        if: ${{ !cancelled() && steps.toolkit.outcome == 'success' && steps.dependencies.outcome == 'success' }}
+        run: cargo +1.100.1 clippy --locked --features interaction-tests --all-targets -- -D warnings
+      - name: Verify locked manifest unchanged
+        if: ${{ !cancelled() }}
+        run: git diff --exit-code -- Cargo.lock
