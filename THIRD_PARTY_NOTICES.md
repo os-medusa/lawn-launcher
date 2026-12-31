@@ -32,8 +32,10 @@ dependency-preparation adaptations retain the MIT license of Lawn Dock
 - Exact unmodified original launchpad.svg blob
   6ccaa433e6c1339ad3885117647fc2aa2d17c33d (BSD-3-Clause) installed
   as shared Launcher icon. Original author preserved under LICENSE.
-- Lawn Toolkit dependency 05facb22b33c24c1bb4f5f166d25b420b448a989,
+- Original Lawn Toolkit dependency 05facb22b33c24c1bb4f5f166d25b420b448a989,
   tree 76da5ab999a8280ceb3b409dfbfa5947acc7f0dd, BSD-3-Clause.
+  Current builds resolve Toolkit main with `scripts/prepare-deps.sh` (or
+  replay a supplied exact snapshot); the script reports its commit and tree.
 - GPUI Fast 0.1.24, upstream crates under their own published licenses.
   Dependency resolution started from exact existing Lawn Dock
   Cargo.lock Git blob ee180d4625cada45316327f5a5eccc52195d3002,

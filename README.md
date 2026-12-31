@@ -25,8 +25,12 @@ claim of full 1:1 native compositor behavior.**
 
 Use Rust 2024-compatible toolchain (source tests/checks used verified 1.100.1)
 and normal Linux Wayland development/runtime dependencies for GPUI Fast.
-The Toolkit source is pinned to an exact commit and tree, fetched separately,
-not vendored. Cargo registry packages are fixed in `Cargo.lock`.
+The preparation script fetches the current Toolkit `main` branch, checks out
+the resolved commit, and reports its exact commit and tree. It refuses to
+overwrite a modified dependency checkout. Toolkit is not vendored. Cargo
+registry packages are fixed in `Cargo.lock`. For a reproducible packaging
+run, set `LAWN_TOOLKIT_REV` to the resolved full commit SHA and optionally
+`LAWN_TOOLKIT_TREE` to its full tree SHA before running the script.
 
 ```sh
 scripts/prepare-deps.sh
