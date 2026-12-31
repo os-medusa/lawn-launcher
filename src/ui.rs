@@ -2373,6 +2373,51 @@ fn center_label(text: impl Into<String>, font: i32, w: &Window, cx: &App) -> gpu
     label.set_vertically_centered(true);
     label.element(w, cx)
 }
+/// Classic's original EmptyFavorites widget, centered in the grid rather
+/// than the whole window. Both lines wrap at the source's measured width;
+/// a short grid omits the decorative star without removing the guidance.
+fn empty_favorites(grid: Rect, w: &Window, cx: &App) -> gpui::Div {
+    let mut title = Label::new(tr("No favorites yet"));
+    title.set_font_size(16.);
+    title.set_weight(600);
+    title.set_wrap(true);
+    title.set_text_alignment(TextAlignment::Center);
+    let mut hint = Label::new(tr("Right-click an app and choose “Add to Favorites”."));
+    hint.set_font_size(13.);
+    hint.set_wrap(true);
+    hint.set_text_alignment(TextAlignment::Center);
+
+    let width = (grid.w - 16).clamp(1, 340);
+    let title_height = title.height_for_width(f64::from(width), w, cx).ceil() as i32;
+    let hint_height = hint.height_for_width(f64::from(width), w, cx).ceil() as i32;
+    let show_star = grid.h >= title_height + hint_height + 60;
+    let height = if show_star { 39 } else { 0 } + title_height + 5 + hint_height;
+    let x = (f64::from(grid.w - width) / 2.).round() as i32;
+    let mut y = ((f64::from(grid.h - height) / 2.).round() as i32).max(0);
+    let mut body = place(div(), grid).overflow_hidden();
+    if show_star {
+        let icon_x = (f64::from(grid.w - 28) / 2.).round() as i32;
+        body = body.child(
+            place(div(), Rect::new(icon_x, y, 28, 28))
+                .debug_selector(|| "empty-favorites-star".into())
+                .opacity(0.6)
+                .child(Icon::new(glyph_name(FAVORITE_GLYPH), 28.).element(cx)),
+        );
+        y += 39;
+    }
+    body.child(
+        place(title.element(w, cx), Rect::new(x, y, width, title_height))
+            .debug_selector(|| "empty-favorites-title".into()),
+    )
+    .child(
+        place(
+            hint.element(w, cx),
+            Rect::new(x, y + title_height + 5, width, hint_height),
+        )
+        .debug_selector(|| "empty-favorites-hint".into())
+        .opacity(0.78),
+    )
+}
 fn app_icon(row: &Row, icon_size: i32, w: &Window, cx: &App) -> AnyElement {
     let theme = Theme::current(cx);
     let scale = w.scale_factor();
@@ -3093,13 +3138,19 @@ impl Render for Launcher {
             }
         }
         // Actual cells and root order, not a name-sorted substitute.
-        if rows.is_empty() {
+        if rows.is_empty()
+            && loaded
+            && !searching
+            && kind == Variant::Classic
+            && category == FAVORITES
+        {
+            root = root.child(empty_favorites(m.grid_area, w, cx));
+        } else if rows.is_empty() {
             let message = if !loaded {
                 tr("Loading applications…")
             } else if searching {
                 tr("Not found")
             } else if category == FAVORITES {
-                // TODO: Restore the Classic source empty-state star/title/instruction.
                 tr("No favorites")
             } else {
                 tr("No applications")
