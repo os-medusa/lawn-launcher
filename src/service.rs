@@ -4,7 +4,17 @@ use crate::{
     provider::{INTERFACE, OBJECT_PATH, Request},
 };
 use async_channel::Sender;
-use zbus::blocking::{Connection, Proxy, connection::Builder};
+use std::time::Duration;
+use zbus::{
+    Error,
+    blocking::{Connection, connection::Builder},
+    names::OwnedUniqueName,
+};
+
+const DAEMON: &str = "org.freedesktop.DBus";
+const DAEMON_PATH: &str = "/org/freedesktop/DBus";
+const UNOWNED: &str = "org.freedesktop.DBus.Error.NameHasNoOwner";
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
 struct Wire {
     sender: Sender<Request>,
@@ -39,31 +49,57 @@ pub fn register(variant: Variant, sender: Sender<Request>) -> zbus::Result<Conne
         .serve_at(OBJECT_PATH, Wire { sender })?
         .build()
 }
-/// Do not auto-activate a different provider. Exact owner observation followed by
-/// a non-fallback Show request; if it disappears, return the error, not a second launch.
-// TODO: Bound the owner lookup and Show reply; use one GetNameOwner snapshot.
-// A missing owner may start the ordinary provider, but an error must not retry.
-pub fn show_existing(variant: Variant) -> zbus::Result<bool> {
-    let bus = Connection::session()?;
-    let daemon = Proxy::new(
-        &bus,
-        "org.freedesktop.DBus",
-        "/org/freedesktop/DBus",
-        "org.freedesktop.DBus",
-    )?;
-    let owner: bool = daemon.call("NameHasOwner", &(variant.app_id(),))?;
-    if !owner {
-        return Ok(false);
+// Use the same one-lookup, unique-destination policy as LauncherSelection.
+// Merely losing the well-known name is never permission to start a replacement
+// after a Show attempt, including when its result is unknown.
+fn get_owner(bus: &Connection, variant: Variant) -> zbus::Result<Option<OwnedUniqueName>> {
+    match bus.call_method(
+        Some(DAEMON),
+        DAEMON_PATH,
+        Some(DAEMON),
+        "GetNameOwner",
+        &(variant.app_id(),),
+    ) {
+        Ok(message) => Ok(Some(message.body().deserialize()?)),
+        Err(Error::MethodError(name, _, _)) if name.as_str() == UNOWNED => Ok(None),
+        Err(error) => Err(error),
     }
-    let unique: zbus::names::OwnedUniqueName = daemon.call("GetNameOwner", &(variant.app_id(),))?;
-    let proxy = Proxy::new(&bus, unique.as_str(), OBJECT_PATH, INTERFACE)?;
-    let _: () = proxy.call("Show", &())?;
+}
+
+fn show_owner(bus: &Connection, owner: &OwnedUniqueName) -> zbus::Result<()> {
+    let message = bus.call_method(
+        Some(owner.as_str()),
+        OBJECT_PATH,
+        Some(INTERFACE),
+        "Show",
+        &(),
+    )?;
+    message.body().deserialize::<()>()
+}
+
+fn show_existing_on(bus: &Connection, variant: Variant) -> zbus::Result<bool> {
+    let Some(owner) = get_owner(bus, variant)? else {
+        return Ok(false);
+    };
+    show_owner(bus, &owner)?;
     Ok(true)
+}
+
+/// Only the bus daemon's exact NameHasNoOwner reply allows a new startup.
+/// Each lookup/Show method reply has a finite timeout; connection setup is
+/// not covered by that timeout. Owner loss, rejection or an unknown
+/// response from the exact observed connection is an error, not a second launch.
+pub fn show_existing(variant: Variant) -> zbus::Result<bool> {
+    let bus = Builder::session()?
+        .method_timeout(REQUEST_TIMEOUT)
+        .build()?;
+    show_existing_on(&bus, variant)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use zbus::blocking::Proxy;
     #[test]
     #[ignore = "requires explicitly created private dbus-run-session (not user's ambient session)"]
     fn private_bus_two_names_one_interface() {
