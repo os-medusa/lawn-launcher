@@ -41,6 +41,8 @@ pub fn register(variant: Variant, sender: Sender<Request>) -> zbus::Result<Conne
 }
 /// Do not auto-activate a different provider. Exact owner observation followed by
 /// a non-fallback Show request; if it disappears, return the error, not a second launch.
+// TODO: Bound the owner lookup and Show reply; use one GetNameOwner snapshot.
+// A missing owner may start the ordinary provider, but an error must not retry.
 pub fn show_existing(variant: Variant) -> zbus::Result<bool> {
     let bus = Connection::session()?;
     let daemon = Proxy::new(

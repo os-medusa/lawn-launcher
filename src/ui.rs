@@ -184,6 +184,8 @@ impl Session {
             .reconcile_by(self.catalog.model_apps(), |a, b| locale.compare(a, b));
         self.persist(old);
     }
+    // TODO: Reload a resident provider's own theme on explicit Show, retaining
+    // the last valid value; appearance callbacks must use that same preference.
     fn refresh_layout(&mut self) {
         if self.preview {
             return;
@@ -262,6 +264,8 @@ impl Session {
             }
         }
     }
+    // TODO: Fence the launch notice and model refresh to the exact request
+    // and view generation, without suppressing a valid badge update.
     fn finish_launch(
         &mut self,
         id: &str,
@@ -302,6 +306,8 @@ fn window_refresh(cx: &mut App) {
         let _ = handle.update(cx, |v, w, cx| v.reconcile_after_model_change(w, cx));
     }
 }
+// TODO(native): The compositor owns visibility generations, input dismissal,
+// keyboard grab and revocation on lock, session/output loss or host replacement.
 fn request(req: Request, cx: &mut App) {
     let change = cx.global_mut::<Owner>().visibility.request(req);
     match change {
@@ -330,6 +336,8 @@ fn request(req: Request, cx: &mut App) {
         Change::Open(generation) => open(generation, cx),
     }
 }
+// TODO(native): Replace the normal system-window path with an admitted
+// compositor-owned Launcher layer. Keep Preview ordinary.
 fn open(generation: u64, cx: &mut App) {
     let session = cx.global::<Owner>().session.clone();
     let (kind, preview) = {
@@ -355,6 +363,8 @@ fn open(generation: u64, cx: &mut App) {
             (f32::from(e.height) - 24.).clamp(1., wanted.1),
         )
     });
+    // TODO(native): Consume one authoritative output/workarea/resting-Dock
+    // snapshot and its configured placement; no centered fallback in native mode.
     let bounds = Bounds::centered(
         display.as_ref().map(|d| d.id()),
         size(px(width), px(height)),
@@ -366,6 +376,8 @@ fn open(generation: u64, cx: &mut App) {
         } else {
             WindowBounds::Windowed(bounds)
         }),
+        // TODO(native): Use the authorized Launcher stacking band under Dock;
+        // a normal toplevel or generic overlay is not a proper system menu.
         kind: WindowKind::Normal,
         focus: true,
         display_id: display.map(|d| d.id()),
@@ -427,6 +439,8 @@ pub fn run(kind: Variant, mode: Mode) -> Result<(), Box<dyn std::error::Error>> 
         return Ok(());
     }
     let preview = matches!(mode, Mode::Preview | Mode::PreviewFixture);
+    // TODO(native): Route Apps/Super to the exact admitted host; a D-Bus name
+    // or queue ACK is not readiness or permission to show an ordinary window.
     if !preview && mode == Mode::Show && service::show_existing(kind)? {
         return Ok(());
     }
@@ -454,6 +468,8 @@ pub fn run(kind: Variant, mode: Mode) -> Result<(), Box<dyn std::error::Error>> 
     };
     gpui_platform::application().run(move |cx: &mut App| {
         lawn_toolkit::ui::init(cx);
+        // TODO: The deterministic fixture must use explicit stock appearance
+        // without reading or subscribing to the ambient session bus.
         appearance::install(session.borrow().theme, cx);
         cx.set_global(Owner {
             session,
@@ -1273,6 +1289,8 @@ impl Launcher {
             cx.notify();
         }
     }
+    // TODO: Never discard a committed search update during a drag; use a
+    // shared normalization rule for the model and navigation.
     fn apply_query(&mut self, value: &str, now: Instant) {
         if self.drag.is_some() {
             return;
@@ -1298,6 +1316,7 @@ impl Launcher {
             self.apply_query(&value, cx.background_executor().now());
         }
     }
+    // TODO: Preserve selection/page on the same category, including search clear.
     fn select_category(&mut self, id: &str, w: &mut Window, cx: &mut Context<Self>) {
         let was_all = self.session.borrow().model.category() == ALL;
         self.session.borrow_mut().model.select_category(id);
@@ -1462,6 +1481,9 @@ impl Launcher {
         w.focus(&field.read(cx).focus_handle(cx), cx);
         cx.notify();
     }
+    // TODO: Restore the nested source Move to Folder menu with visible keyboard
+    // selection, exact current destinations and pulse only after a committed move.
+    // TODO(native): Dock pin/remove must go through the actual Dock owner API.
     fn menu_rows(&self, target: &MenuTarget) -> Vec<(String, Action)> {
         let s = self.session.borrow();
         let model = &s.model;
@@ -1812,6 +1834,8 @@ impl Launcher {
             cx.stop_propagation();
         }
     }
+    // TODO: Reject structural drag while the committed editor already contains
+    // a search query, even before the debounce; restore source icon-only threshold.
     fn start_drag(
         &mut self,
         item: &DragItem,
@@ -1869,6 +1893,7 @@ impl Launcher {
             self.reconcile_after_model_change(w, cx);
         }
     }
+    // TODO: Use the original variant-specific FullScreen edge-paging geometry.
     fn drag_target(&self, id: &str, position: Point<Pixels>, m: &Metrics) -> DropTarget {
         if self.painted_extent != (m.width, m.height) {
             return DropTarget::Outside;
@@ -2398,6 +2423,7 @@ impl Launcher {
         // Keyboard focus belongs to the launcher/search, not each category.
         // Preserve that ownership while exposing a named semantic button.
         let el = Button::new(format!("category-{id}"))
+            // TODO: Restore source category keyboard focus and arrow navigation.
             .focusable(false)
             .accessibility_label(title.clone())
             .aria_selected(selected)
@@ -3042,6 +3068,7 @@ impl Render for Launcher {
                 );
                 root = root.child(
                     place(div(), rect)
+                        // TODO: Source compact search header and semantic picker action.
                         .id("compact-categories")
                         .rounded(px(7.))
                         .bg(Rgba::from(theme.text.with_alpha(0.07)))
@@ -3072,6 +3099,7 @@ impl Render for Launcher {
             } else if searching {
                 tr("Not found")
             } else if category == FAVORITES {
+                // TODO: Restore the Classic source empty-state star/title/instruction.
                 tr("No favorites")
             } else {
                 tr("No applications")

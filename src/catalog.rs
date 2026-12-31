@@ -92,6 +92,7 @@ impl Catalog {
             .collect();
         Self { entries }
     }
+    // TODO: Preserve Toolkit registry order for newly discovered applications.
     pub fn model_apps(&self) -> Vec<App> {
         self.entries
             .values()
@@ -142,6 +143,8 @@ pub enum Update {
     Catalog(Catalog),
     Error(String),
 }
+// TODO: Measure burst updates and coalesce complete catalog snapshots without
+// losing installation/badge transitions or terminal errors.
 pub fn watch() -> io::Result<Receiver<Update>> {
     let (out, rx) = async_channel::unbounded();
     std::thread::Builder::new()
@@ -198,6 +201,8 @@ pub enum LaunchOutcome {
 }
 /// Delegate desktop execution to native GIO or the registry-provided Bundle
 /// handler argv. Neither raw desktop shell execution nor payload bypass.
+// TODO(native): Use a compositor-issued, one-use activation token for the
+// exact current Launcher input serial; do not inherit or fabricate one.
 pub fn launch(app: &DesktopEntry) -> io::Result<LaunchRequest> {
     if app.bundle {
         let command = app.command();
@@ -218,6 +223,8 @@ pub fn launch(app: &DesktopEntry) -> io::Result<LaunchRequest> {
         .map(LaunchRequest::Gio)
 }
 /// A timeout is unknown, never a definitive failure/retry or badge clear.
+// TODO: Check the monotonic deadline before accepting the observed exit;
+// exercise scheduler overshoot with a deterministic clock.
 pub fn wait_gio_request(child: &mut Child, limit: Duration) -> LaunchOutcome {
     let deadline = std::time::Instant::now() + limit;
     loop {
