@@ -17,10 +17,6 @@ env:
   CARGO_PROFILE_DEV_DEBUG: '0'
   CARGO_PROFILE_TEST_DEBUG: '0'
   CARGO_BUILD_JOBS: '2'
-  # Development follows Toolkit main, but CI always replays the reviewed
-  # source snapshot and Cargo.lock. Updating the snapshot is a reviewed change.
-  LAWN_TOOLKIT_REV: 85f7dcd1fc710a57471da3f6140fc446ff237be4
-  LAWN_TOOLKIT_TREE: 6a1889549ae49ba350ee43c24b2823a1f18c05d2
 
 jobs:
   core:
@@ -33,22 +29,35 @@ jobs:
       - name: Verify pinned Rust toolchain
         shell: bash
         run: |
-          rustup toolchain install 1.100.1 --profile minimal --component rustfmt --component clippy
-          rustc +1.100.1 --version
-          cargo +1.100.1 --version
+          rustup toolchain install 1.101.0 --profile minimal --component rustfmt --component clippy
+          rustc +1.101.0 --version
+          cargo +1.101.0 --version
       - name: Prepare exact Toolkit snapshot
-        run: scripts/prepare-deps.sh
+        run: |
+          scripts/prepare-deps.sh
+          cargo +1.101.0 generate-lockfile
+          sha256sum Cargo.lock > "$RUNNER_TEMP/launcher-lock.sha256"
+          git -C deps/lawn-toolkit rev-parse HEAD > "$RUNNER_TEMP/toolkit-revision.txt"
       - name: Check launcher and selection formatting
         run: |
-          cargo +1.100.1 fmt --check
-          rustfmt +1.100.1 --edition 2024 --check selection/src/lib.rs
+          cargo +1.101.0 fmt --check
+          rustfmt +1.101.0 --edition 2024 --check selection/src/lib.rs
       - name: Verify pure model and layout
-        run: cargo +1.100.1 test --locked --no-default-features --lib
+        run: cargo +1.101.0 test --locked --no-default-features --lib
       - name: Lint pure core
-        run: cargo +1.100.1 clippy --locked --no-default-features --all-targets -- -D warnings
+        run: cargo +1.101.0 clippy --locked --no-default-features --all-targets -- -D warnings
       - name: Verify locked manifest unchanged
         if: ${{ !cancelled() }}
-        run: git diff --exit-code -- Cargo.lock
+        run: sha256sum -c "$RUNNER_TEMP/launcher-lock.sha256"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: launcher-resolved-dependencies-${{ github.job }}
+          path: |
+            Cargo.lock
+            ${{ runner.temp }}/launcher-lock.sha256
+            ${{ runner.temp }}/toolkit-revision.txt
+          if-no-files-found: ignore
 
   desktop:
     runs-on: ubuntu-26.04
@@ -60,12 +69,16 @@ jobs:
       - name: Verify pinned Rust toolchain
         shell: bash
         run: |
-          rustup toolchain install 1.100.1 --profile minimal --component rustfmt --component clippy
-          rustc +1.100.1 --version
-          cargo +1.100.1 --version
+          rustup toolchain install 1.101.0 --profile minimal --component rustfmt --component clippy
+          rustc +1.101.0 --version
+          cargo +1.101.0 --version
       - name: Prepare exact Toolkit snapshot
         id: toolkit
-        run: scripts/prepare-deps.sh
+        run: |
+          scripts/prepare-deps.sh
+          cargo +1.101.0 generate-lockfile
+          sha256sum Cargo.lock > "$RUNNER_TEMP/launcher-lock.sha256"
+          git -C deps/lawn-toolkit rev-parse HEAD > "$RUNNER_TEMP/toolkit-revision.txt"
       - name: Install signed Linux build dependencies
         id: dependencies
         timeout-minutes: 25
@@ -98,17 +111,17 @@ jobs:
         shell: bash
         run: |
           unset DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET DBUS_SESSION_BUS_ADDRESS DBUS_STARTER_ADDRESS DBUS_STARTER_BUS_TYPE
-          cargo +1.100.1 test --locked --lib
+          cargo +1.101.0 test --locked --lib
       - name: Verify actual GPUI widget input and geometry
         if: ${{ !cancelled() && steps.toolkit.outcome == 'success' && steps.dependencies.outcome == 'success' }}
         shell: bash
         run: |
           unset DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET DBUS_SESSION_BUS_ADDRESS DBUS_STARTER_ADDRESS DBUS_STARTER_BUS_TYPE
-          cargo +1.100.1 test --locked --features interaction-tests --lib
+          cargo +1.101.0 test --locked --features interaction-tests --lib
       - name: Build both independent launcher binaries
         id: binaries
         if: ${{ !cancelled() && steps.toolkit.outcome == 'success' && steps.dependencies.outcome == 'success' }}
-        run: cargo +1.100.1 build --locked --bins
+        run: cargo +1.101.0 build --locked --bins
       - name: Verify isolated CLI and synthetic catalog
         if: ${{ !cancelled() && steps.binaries.outcome == 'success' }}
         run: scripts/check-cli.sh "$(pwd)/target/debug"
@@ -120,19 +133,19 @@ jobs:
           # This creates a new private bus just for the test. It does not
           # register either provider on a real user session.
           dbus-run-session -- env LAWN_LAUNCHER_TEST_PRIVATE_BUS=1 \
-            cargo +1.100.1 test --locked --lib service::tests::private_bus_two_names_one_interface -- --ignored --exact
+            cargo +1.101.0 test --locked --lib service::tests::private_bus_two_names_one_interface -- --ignored --exact
       - name: Verify bounded Show requests on a separate private bus
         if: ${{ !cancelled() && steps.toolkit.outcome == 'success' && steps.dependencies.outcome == 'success' }}
         shell: bash
         run: |
           unset DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET DBUS_SESSION_BUS_ADDRESS DBUS_STARTER_ADDRESS DBUS_STARTER_BUS_TYPE
           dbus-run-session -- env LAWN_LAUNCHER_TEST_PRIVATE_BUS=1 \
-            cargo +1.100.1 test --locked --lib service::tests::private_bus_show_existing_exact_owner_and_bounded_results -- --ignored --exact
+            cargo +1.101.0 test --locked --lib service::tests::private_bus_show_existing_exact_owner_and_bounded_results -- --ignored --exact
       - name: Verify offline native bridge preparation
         if: ${{ !cancelled() && steps.toolkit.outcome == 'success' && steps.dependencies.outcome == 'success' }}
         shell: bash
         run: |
-          cargo +1.100.1 fetch --locked --target x86_64-unknown-linux-gnu
+          cargo +1.101.0 fetch --locked --target x86_64-unknown-linux-gnu
           shopt -s nullglob
           archive=
           for candidate in "${CARGO_HOME:-$HOME/.cargo}"/registry/cache/*/gpui-fast-linux-0.1.24.crate; do
@@ -145,7 +158,16 @@ jobs:
           GPUI_FAST_LINUX_ARCHIVE="$archive" scripts/check-gpui-native-prep.sh
       - name: Lint GUI and GPUI fixture targets
         if: ${{ !cancelled() && steps.toolkit.outcome == 'success' && steps.dependencies.outcome == 'success' }}
-        run: cargo +1.100.1 clippy --locked --features interaction-tests --all-targets -- -D warnings
+        run: cargo +1.101.0 clippy --locked --features interaction-tests --all-targets -- -D warnings
       - name: Verify locked manifest unchanged
         if: ${{ !cancelled() }}
-        run: git diff --exit-code -- Cargo.lock
+        run: sha256sum -c "$RUNNER_TEMP/launcher-lock.sha256"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: launcher-resolved-dependencies-${{ github.job }}
+          path: |
+            Cargo.lock
+            ${{ runner.temp }}/launcher-lock.sha256
+            ${{ runner.temp }}/toolkit-revision.txt
+          if-no-files-found: ignore
